@@ -76,10 +76,15 @@ def make_fake_specialist(agent_key: str, service_url: str):
                 dialog = (event.get("parameters") or {}).get("dialogEvent", {})
                 tokens = (dialog.get("features", {}).get("text", {}) or {}).get("tokens", [])
                 text = tokens[0].get("value", "") if tokens else ""
+                to = event.get("to") or {}
+                convener_handoff = (
+                    dialog.get("speakerUri") == convener.CONVENER_MANIFEST.identification.speakerUri
+                    and service_url in (to.get("serviceUrl"), to.get("speakerUri"))
+                )
                 if state["floor_granted"]:
                     state["open_question"] = None
                     out_events.append(reply(text))
-                elif dialog.get("speakerUri") == HUMAN_SPEAKER_URI:
+                elif dialog.get("speakerUri") == HUMAN_SPEAKER_URI or convener_handoff:
                     state["open_question"] = text
         return {"openFloor": {"conversation": {}, "sender": {"speakerUri": f"tag:{agent_key}", "serviceUrl": service_url}, "events": out_events}}
 
@@ -132,8 +137,31 @@ def send_human_utterance(conv, deliver, text, routing_mode=None):
     return floor_router.process_envelope(conv, envelope, FLOOR_MANAGER_IDENTITY, deliver)
 
 
+def utterance_texts(executed, speaker_uri):
+    return [
+        e["parameters"]["dialogEvent"]["features"]["text"]["tokens"][0]["value"]
+        for e in executed
+        if e.get("eventType") == "utterance" and e["parameters"]["dialogEvent"].get("speakerUri") == speaker_uri
+    ]
+
+
+CONVENER_SPEAKER_URI = convener.CONVENER_MANIFEST.identification.speakerUri
+
+
+def specialist_replies(executed):
+    # Not the convener's: a revision request quotes the specialist's answer.
+    return [
+        e["parameters"]["dialogEvent"]["features"]["text"]["tokens"][0]["value"]
+        for e in executed
+        if e.get("eventType") == "utterance" and "analysis of" in str(e)
+        and e["parameters"]["dialogEvent"].get("speakerUri") != CONVENER_SPEAKER_URI
+    ]
+
+
 class RoundRobinIntegrationTests(unittest.TestCase):
     def setUp(self):
+        convener._paused_rounds.clear()
+        self.addCleanup(convener._paused_rounds.clear)
         self.conv = ConversationState(conv_id="integration-rr")
         self.nutrition_handle, self.nutrition_state, self.nutrition_url = make_fake_specialist("nutrition", convener.AGENTS["nutrition"]["url"])
         self.procurement_handle, self.procurement_state, self.procurement_url = make_fake_specialist("procurement", convener.AGENTS["procurement"]["url"])
@@ -158,34 +186,98 @@ class RoundRobinIntegrationTests(unittest.TestCase):
         invite_and_accept(self.conv, self.deliver, "tag:procurement", self.procurement_url)
         invite_and_accept(self.conv, self.deliver, "tag:shopping_list", self.shopping_list_url)
 
-    def test_round_robin_visits_each_agent_once_and_ends_fully_revoked(self):
+    def _start_round(self):
         classification = {"action": "ask_agents", "addressed_agent_key": None, "agent_keys": ["nutrition", "procurement", "shopping_list"]}
         with patch.object(convener, "classify_utterance", return_value=classification):
-            executed = send_human_utterance(self.conv, self.deliver, "evaluate this weekly menu", routing_mode="round_robin")
+            return send_human_utterance(self.conv, self.deliver, "evaluate this weekly menu", routing_mode="round_robin")
 
-        reply_texts = [
-            e["parameters"]["dialogEvent"]["features"]["text"]["tokens"][0]["value"]
-            for e in executed
-            if e.get("eventType") == "utterance" and e.get("parameters", {}).get("dialogEvent", {}).get("speakerUri", "").startswith("tag:") and "analysis of" in str(e)
-        ]
-        self.assertEqual(len(reply_texts), 3)
-        self.assertTrue(any("nutrition analysis" in t for t in reply_texts))
-        self.assertTrue(any("procurement analysis" in t for t in reply_texts))
-        self.assertTrue(any("shopping_list analysis" in t for t in reply_texts))
+    def _all_revoked(self):
+        return not any(s["floor_granted"] for s in (self.nutrition_state, self.procurement_state, self.shopping_list_state))
 
-        # The question went out once, from the person; the convener only
-        # granted turns -- it never repeated the question -- and each agent
-        # answered the question it had heard.
-        utterance_speakers = [e["parameters"]["dialogEvent"].get("speakerUri") for e in executed if e.get("eventType") == "utterance"]
-        self.assertEqual(utterance_speakers.count(HUMAN_SPEAKER_URI), 1)
-        self.assertNotIn(convener.CONVENER_MANIFEST.identification.speakerUri, utterance_speakers)
-        for state in (self.nutrition_state, self.procurement_state, self.shopping_list_state):
-            self.assertEqual(state["asked"], ["evaluate this weekly menu"])
+    def _say(self, text):
+        return send_human_utterance(self.conv, self.deliver, text, routing_mode="round_robin")
 
-        # Every specialist ends the round revoked -- no one left holding the floor.
-        self.assertFalse(self.nutrition_state["floor_granted"])
-        self.assertFalse(self.procurement_state["floor_granted"])
-        self.assertFalse(self.shopping_list_state["floor_granted"])
+    def test_feedback_on_an_answer_gets_it_revised_before_the_round_moves_on(self):
+        executed = self._start_round()
+
+        # Only the first specialist answers; then the convener asks the user
+        # for feedback on that answer, and nobody holds the floor.
+        self.assertEqual(len(specialist_replies(executed)), 1)
+        self.assertIn("nutrition analysis", specialist_replies(executed)[0])
+        prompts = utterance_texts(executed, CONVENER_SPEAKER_URI)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("Nutrition Specialist's answer", prompts[0])
+        self.assertIn("Procurement Specialist", prompts[0])
+        self.assertTrue(self._all_revoked())
+        self.assertEqual(self.procurement_state["asked"], [])
+
+        # Feedback: the Nutrition Specialist revises its own answer, given
+        # the question, that answer and the feedback; the round waits.
+        with patch.object(convener, "_classify_reply_at_pause", return_value="feedback"):
+            executed = self._say("make it vegetarian")
+        self.assertEqual(len(specialist_replies(executed)), 1)
+        self.assertEqual(len(self.nutrition_state["asked"]), 2)
+        revision_request = self.nutrition_state["asked"][1]
+        self.assertIn("revise", revision_request)
+        self.assertIn("evaluate this weekly menu", revision_request)
+        self.assertIn("nutrition analysis of: evaluate this weekly menu", revision_request)  # its first answer
+        self.assertIn("make it vegetarian", revision_request)
+        self.assertEqual(self.procurement_state["asked"], [])
+        # ...and the revision is paused on, too.
+        self.assertIn("Nutrition Specialist's answer", utterance_texts(executed, CONVENER_SPEAKER_URI)[-1])
+        self.assertTrue(self._all_revoked())
+
+        # "continue": the next specialist gets the question plus the
+        # feedback so far -- not the word "continue".
+        executed = self._say("continue")
+        asked = self.procurement_state["asked"][0]
+        self.assertIn("evaluate this weekly menu", asked)
+        self.assertIn("make it vegetarian", asked)
+        self.assertNotIn("continue", asked)
+        self.assertIn("Procurement Specialist's answer", utterance_texts(executed, CONVENER_SPEAKER_URI)[-1])
+
+        # The last specialist's answer gets a pause as well.
+        executed = self._say("continue")
+        self.assertEqual(len(self.shopping_list_state["asked"]), 1)
+        last_prompt = utterance_texts(executed, CONVENER_SPEAKER_URI)[-1]
+        self.assertIn("Shopping List Specialist's answer", last_prompt)
+        self.assertIn("That's everyone", last_prompt)
+
+        executed = self._say("done")
+        self.assertEqual(utterance_texts(executed, CONVENER_SPEAKER_URI), ["Round complete."])
+        self.assertTrue(self._all_revoked())
+        self.assertNotIn(self.conv.conv_id, convener._paused_rounds)
+
+    def test_feedback_on_the_last_answer_gets_it_revised(self):
+        self._start_round()
+        self._say("continue")
+        self._say("continue")
+        with patch.object(convener, "_classify_reply_at_pause", return_value="feedback"):
+            executed = self._say("round up to whole cases")
+        self.assertEqual(len(self.shopping_list_state["asked"]), 2)
+        self.assertIn("round up to whole cases", self.shopping_list_state["asked"][1])
+        self.assertIn("Shopping List Specialist's answer", utterance_texts(executed, CONVENER_SPEAKER_URI)[-1])
+        self.assertTrue(self._all_revoked())
+
+    def test_stop_at_a_pause_ends_the_round(self):
+        self._start_round()
+        executed = send_human_utterance(self.conv, self.deliver, "stop", routing_mode="round_robin")
+
+        self.assertEqual(specialist_replies(executed), [])
+        self.assertEqual(utterance_texts(executed, CONVENER_SPEAKER_URI), ["OK, ending this round."])
+        self.assertEqual(self.procurement_state["asked"], [])
+        self.assertNotIn(self.conv.conv_id, convener._paused_rounds)
+
+    def test_direct_address_at_a_pause_goes_to_that_specialist_and_drops_the_round(self):
+        self._start_round()
+        executed = send_human_utterance(self.conv, self.deliver, "Shopping List Specialist, how much rice?", routing_mode="round_robin")
+
+        replies = specialist_replies(executed)
+        self.assertEqual(len(replies), 1)
+        self.assertIn("shopping_list analysis", replies[0])
+        self.assertEqual(self.procurement_state["asked"], [])
+        self.assertNotIn(self.conv.conv_id, convener._paused_rounds)
+        self.assertTrue(self._all_revoked())
 
     def test_round_robin_agents_answer_in_classification_order_one_at_a_time(self):
         # nutrition must never be granted before it's nutrition's turn, etc.
@@ -228,6 +320,8 @@ class RoundRobinIntegrationTests(unittest.TestCase):
 
 class FullSweepIntegrationTests(unittest.TestCase):
     def setUp(self):
+        convener._paused_rounds.clear()
+        self.addCleanup(convener._paused_rounds.clear)
         self.conv = ConversationState(conv_id="integration-sweep")
         self.nutrition_handle, self.nutrition_state, self.nutrition_url = make_fake_specialist("nutrition", convener.AGENTS["nutrition"]["url"])
         self.procurement_handle, self.procurement_state, self.procurement_url = make_fake_specialist("procurement", convener.AGENTS["procurement"]["url"])
@@ -253,6 +347,9 @@ class FullSweepIntegrationTests(unittest.TestCase):
         self.assertEqual(len(reply_texts), 2)
         self.assertFalse(self.nutrition_state["floor_granted"])
         self.assertFalse(self.procurement_state["floor_granted"])
+        # Full sweep never pauses for feedback.
+        self.assertEqual(utterance_texts(executed, CONVENER_SPEAKER_URI), [])
+        self.assertEqual(convener._paused_rounds, {})
 
 
 class TeamScopedInviteIntegrationTests(unittest.TestCase):

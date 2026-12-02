@@ -13,9 +13,9 @@ Configure via environment variables:
   LLM_MODEL      - OpenAI model name (default: gpt-4o-mini)
   LLM_PROVIDER   - 'auto' (try Ollama first, then OpenAI), 'ollama', or 'openai'
 
-  CLASSIFIER_OLLAMA_MODEL / CLASSIFIER_LLM_MODEL - tiny model tier for the
-    convener's routing/intent classification (a narrow decision that
-    degrades safely to a regex fallback).
+  CLASSIFIER_OLLAMA_MODEL / CLASSIFIER_LLM_MODEL - small model tier for the
+    convener's routing/intent classification and its feedback-or-new-request
+    check (narrow decisions that degrade safely to a fallback).
   LOOKUP_OLLAMA_MODEL / LOOKUP_LLM_MODEL - smaller model tier for the
     specialists that mostly look up and format data (nutrition, recipe/
     portion, menu optimization, inventory, procurement, shopping list)
@@ -55,7 +55,9 @@ LLM_MODEL = os.getenv("LLM_MODEL", "gpt-4o-mini")
 # CLASSIFIER_OLLAMA_MODEL defaults to the same model as OLLAMA_MODEL (a
 # no-op) rather than guessing a smaller tag, since there's no way to know
 # what's actually pulled locally -- set it explicitly in .env (e.g.
-# "qwen2.5:3b" or "llama3.2:1b") if you have a smaller model available.
+# "qwen2.5:7b") if you have a smaller model available. Not a 1B model:
+# llama3.2:1b misrouted 4 of 10 sample requests live (and often answered
+# the message instead of classifying it); qwen2.5:7b got them all right.
 CLASSIFIER_LLM_MODEL = os.getenv("CLASSIFIER_LLM_MODEL", "gpt-4.1-nano")
 CLASSIFIER_OLLAMA_MODEL = os.getenv("CLASSIFIER_OLLAMA_MODEL", OLLAMA_MODEL)
 

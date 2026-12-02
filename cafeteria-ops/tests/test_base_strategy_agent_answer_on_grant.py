@@ -92,6 +92,27 @@ class AnswerOnGrantTests(unittest.TestCase):
         self._send([self._utterance("actually, plan just Monday")])
         self.assertEqual(self._texts(self._send([self._grant()])), ["answer: actually, plan just Monday"])
 
+    def test_a_convener_handoff_addressed_to_me_replaces_the_users_reply_to_a_pause(self):
+        # Round-robin feedback pause: the user's "continue" reaches every
+        # agent, then the convener hands this agent the round's question
+        # plus feedback. The handoff is what gets answered, publicly.
+        self._send([self._utterance("plan the week")])
+        self._send([self._utterance("continue")])
+        handoff = self._utterance("Your turn. The question for this round: plan the week", speaker=CONVENER)
+        handoff["to"] = self.me
+        self.assertEqual(self._send([handoff]), [])  # no floor yet: quiet
+        replies = self._send([self._grant()])
+        self.assertEqual(self._texts(replies), ["answer: Your turn. The question for this round: plan the week"])
+        self.assertFalse((replies[0].get("to") or {}).get("private", False))
+
+    def test_a_convener_handoff_to_another_agent_or_everyone_is_not_my_question(self):
+        self._send([self._utterance("plan the week")])
+        to_other = self._utterance("Your turn. The question for this round: plan the week", speaker=CONVENER)
+        to_other["to"] = {"speakerUri": OTHER_AGENT, "serviceUrl": OTHER_AGENT}
+        self._send([to_other])
+        self._send([self._utterance("Next up: Echo Specialist. Any feedback?", speaker=CONVENER)])
+        self.assertEqual(self._texts(self._send([self._grant()])), ["answer: plan the week"])
+
     def test_a_stale_question_is_not_answered(self):
         self._send([self._utterance("plan the week")])
         with patch.object(bsa.time, "time", return_value=time.time() + EchoAgent._OPEN_QUESTION_TTL_S + 1):

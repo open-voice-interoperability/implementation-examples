@@ -622,6 +622,18 @@ class StrategyBotAgent(BotAgent):
                 return False
         return True
 
+    def _is_convener_handoff(self, event, speaker_uri: str) -> bool:
+        """True for a convener utterance addressed to this agent by name --
+        how the convener hands over a round-robin turn after pausing for the
+        user's feedback: the round's question plus that feedback. Kept as
+        the question to answer on the grant that follows, in place of what
+        the user said at the pause (often just "continue"). A convener
+        utterance to everyone (no `to`) is a status message, not a question."""
+        if self._speaker_label(speaker_uri) != "Convener":
+            return False
+        to_value = self._get_attr(event, "to")
+        return to_value is not None and self._is_addressed_to_me(event)
+
     def _handle_revoke_floor(self, event, in_envelope: Envelope, out_envelope: Envelope) -> None:
         """Block utterance responses until the next grantFloor event."""
         self._floor_granted = False
@@ -1135,7 +1147,8 @@ class StrategyBotAgent(BotAgent):
             # Floor gate: only respond when we currently hold the floor, unless
             # the gate has been explicitly disabled for direct/testing use.
             if not self._floor_granted and self._enforce_floor_gate:
-                if observed_text and self._is_person(speaker_uri, in_envelope):
+                if observed_text and (self._is_person(speaker_uri, in_envelope)
+                                      or self._is_convener_handoff(event, speaker_uri)):
                     # Kept to answer when the floor is granted (see
                     # _handle_grant_floor); a newer question replaces it.
                     self._open_questions[conv_id] = (event, time.time())

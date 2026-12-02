@@ -13,12 +13,15 @@ Chain survive as organizational groupings -- team-scoped invites ("invite
 the supply chain team") and aliases -- not as separate convener processes.
 """
 
+import difflib
 import functools
 import json
 import logging
 import os
 import re
 import sys
+import threading
+import time
 
 from flask import Flask, Response, request, jsonify
 
@@ -740,9 +743,341 @@ def _decide_for_human_utterance(text: str, routing_mode: str, max_words: int, co
     return events
 
 
-def _decide_for_specialist_reply(speaker_uri: str, routing_mode: str, question_text: str, max_words: int,
-                                  round_turn_order: list[str], conversant_records: list[dict]) -> list:
+# --- Feedback pauses in round-robin --------------------------------------
+#
+# After each specialist's answer in a round-robin round -- the last one
+# included -- the convener stops and asks the user for feedback on it.
+# Feedback goes back to that specialist, which revises its answer (and
+# the revision gets the same pause); "continue" moves on to the next
+# specialist, carrying the feedback so far; "stop" ends the round. The
+# user's reply is a new utterance, which makes the floor manager start a
+# new round and forget this one -- so the convener keeps the paused round
+# itself, per conversation. This is the one piece of state the convener
+# holds; everything else still comes from the floor manager on each call.
+#
+# conv_id -> {"question", "max_words", "remaining": [agent keys still to
+# speak, in order], "feedback": [user comments so far], "last_key" /
+# "last_answer": the answer the pause is about, "current": key of the
+# specialist now holding the floor (None while waiting for the user),
+# "awaiting_user": bool, "updated": time}
+_paused_rounds: dict[str, dict] = {}
+_paused_rounds_lock = threading.Lock()
+
+# A round left waiting longer than this is over: the user's next message is
+# a fresh question, not feedback on it.
+PAUSED_ROUND_TTL_S = 30 * 60
+
+# Replies at a pause that mean "carry on" or "stop" without needing the LLM.
+# A reply is cut into clauses (at punctuation and "and"/"then"/"so"/"but"),
+# and every clause has to be one of the phrases below -- so "ok, looks
+# great, thanks!" carries on, but "looks good but less salt" doesn't match
+# here and goes to the LLM, which reads it as feedback.
+_APPROVAL_CLAUSE_RE = re.compile(
+    r"(ok(ay)?|k|kk|alright|all right|right|yes|yeah|yep|yup|yes please|sure|fine|good|great|perfect|nice|cool|"
+    r"excellent|awesome|lovely|wonderful|brilliant|fantastic|super|neat|got it|understood|agreed|i agree|"
+    r"(that|this|it|everything|all)?\s*('s|s| is| looks| sounds| seems)?\s*(very |really |pretty |so |quite |all )?"
+    r"(good|great|fine|ok(ay)?|perfect|excellent|nice|helpful|reasonable|right|correct|solid)"
+    r"( to me| by me| enough)?|"
+    r"(looks|sounds|seems) (very |really |pretty |so |quite )?(good|great|fine|ok(ay)?|perfect|excellent|nice|"
+    r"reasonable|right|solid)( to me)?|"
+    r"(i'?m|i am|we'?re|we are) (happy|good|fine|satisfied|ok(ay)?)( with (that|it|this|the answer))?|"
+    r"happy with (that|it|this)|(i )?(like|love) (it|that|this)|(good|nice|great) (job|work|answer)|well done|"
+    r"no|nope|nah|none|nothing|no (feedback|changes?|comments?|notes|edits|problems|issues|complaints)"
+    r"( from me| here)?|nothing (to add|else|further|from me|here)|no thanks|all set)",
+    re.IGNORECASE,
+)
+_CONTINUE_CLAUSE_RE = re.compile(
+    r"(let'?s |please |you can |we can )?(continue|go on|go ahead|proceed|keep going|carry on|move on|"
+    r"(go|move|on) to the next( one| specialist| agent| person)?|next( one| specialist| agent| person)?|"
+    r"(hear from )?the next( one| specialist| agent| person)?|who'?s next)( please)?",
+    re.IGNORECASE,
+)
+_STOP_CLAUSE_RE = re.compile(
+    r"(let'?s |please |you can |we can )?(stop|stop here|end( the| this)? round|end (it )?here|"
+    r"wrap (it )?up|that'?s (enough|all|it)|enough|(i'?m|we'?re|i am|we are) (all )?(done|finished)|"
+    r"done|finished|skip the rest|no more)",
+    re.IGNORECASE,
+)
+_PAUSE_REPLY_SPLIT_RE = re.compile(r"[,.;:!?\n]+|\s+[-–—]+\s+|\b(?:and|then|so|but)\b", re.IGNORECASE)
+_PAUSE_REPLY_FILLER_RE = re.compile(r"\b(please|thanks|thank you|thx|ty|now|just|then|oh|well|hmm|um)\b",
+                                    re.IGNORECASE)
+
+
+def _is_continue_typo(clause: str) -> bool:
+    """'oontinue', 'contineu', 'coninue' ... -- one mistyped word."""
+    word = clause.lower()
+    return (" " not in word and 6 <= len(word) <= 10
+            and difflib.SequenceMatcher(None, word, "continue").ratio() >= 0.8)
+
+
+def _quick_pause_reply(text: str) -> str | None:
+    """'continue', 'stop', or None when the reply isn't made only of
+    approval / carry-on / stop phrases (then the LLM decides)."""
+    normalized = (text or "").replace("’", "'").replace("\U0001F44D", ", ok,").replace("\U0001F44C", ", ok,").strip()
+    clauses = [c.strip() for c in _PAUSE_REPLY_SPLIT_RE.split(normalized) if c and c.strip()]
+    kinds = set()
+    for clause in clauses:
+        clause = " ".join(_PAUSE_REPLY_FILLER_RE.sub(" ", clause).split())
+        if not clause:
+            continue
+        if _STOP_CLAUSE_RE.fullmatch(clause):
+            kinds.add("stop")
+        elif (_CONTINUE_CLAUSE_RE.fullmatch(clause) or _APPROVAL_CLAUSE_RE.fullmatch(clause)
+              or _is_continue_typo(clause)):
+            kinds.add("continue")
+        else:
+            return None
+    if "stop" in kinds:
+        return "stop"
+    if kinds or clauses:  # all approval -- or only "thanks" / "please"
+        return "continue"
+    return None
+
+
+def _get_paused_round(conv_id: str) -> dict | None:
+    with _paused_rounds_lock:
+        state = _paused_rounds.get(conv_id)
+        if state and time.time() - state["updated"] > PAUSED_ROUND_TTL_S:
+            _paused_rounds.pop(conv_id, None)
+            return None
+        return state
+
+
+def _set_paused_round(conv_id: str, state: dict) -> None:
+    state["updated"] = time.time()
+    with _paused_rounds_lock:
+        _paused_rounds[conv_id] = state
+
+
+def _clear_paused_round(conv_id: str) -> None:
+    with _paused_rounds_lock:
+        _paused_rounds.pop(conv_id, None)
+
+
+def _agent_name(key: str | None) -> str:
+    return AGENTS.get(key or "", {}).get("name", key or "the specialist")
+
+
+def _pause_prompt_text(answered_key: str, next_key: str | None) -> str:
+    """Kept in sync by hand with cafeteria-ops.html's FEEDBACK_PAUSE_RE."""
+    ask = f"Any feedback on the {_agent_name(answered_key)}'s answer? I'll ask them to revise it."
+    if next_key:
+        return (f"{ask} If not, the {_agent_name(next_key)} goes next in a few seconds -- "
+                f"say \"continue\" to go now, or \"stop\" to end this round.")
+    return f"{ask} That's everyone this round -- if not, the round ends in a few seconds."
+
+
+# A specialist's previous answer is quoted back to it in a revision request;
+# beyond this it's cut (its own conversation history holds it in full).
+_MAX_QUOTED_ANSWER_CHARS = 3000
+
+
+def _handoff_text(question: str, feedback: list[str]) -> str:
+    """What the convener tells the next specialist when it gets its turn
+    after a pause. Doesn't open with the specialist's name: an utterance
+    that does sends it through the agent's scope check."""
+    text = f"Your turn. The question for this round: {question}"
+    if feedback:
+        text += "\n\nFeedback from the user so far this round:\n" + "\n".join(f"- {f}" for f in feedback)
+    return text
+
+
+def _revision_text(question: str, previous_answer: str, feedback: str, earlier_feedback: list[str]) -> str:
+    """Asks a specialist to revise the answer it just gave, in light of the
+    user's feedback on it."""
+    answer = previous_answer.strip()
+    if len(answer) > _MAX_QUOTED_ANSWER_CHARS:
+        answer = answer[:_MAX_QUOTED_ANSWER_CHARS].rstrip() + " …"
+    text = ("Please revise your previous answer, taking the user's feedback into account. "
+            "Give the full revised answer, not just the changes.\n\n"
+            f"The question for this round: {question}\n\n"
+            f"Your previous answer:\n{answer or '(see your last reply above)'}\n\n"
+            f"The user's feedback on it: {feedback}")
+    if earlier_feedback:
+        text += "\n\nEarlier feedback this round (still applies):\n" + "\n".join(f"- {f}" for f in earlier_feedback)
+    return text
+
+
+def _feedback_check_prompt(question: str, answered_name: str) -> str:
+    return f"""You help run a cafeteria-planning discussion.
+The user asked: "{question}"
+The {answered_name} answered, and the user was then asked for feedback on that answer.
+
+Classify the user's reply:
+- CONTINUE: the user is happy with the answer and asks for no change -- approval, thanks, \
+"move on", "who's next?", "I'm happy with that".
+- STOP: the user wants to end this round of answers now.
+- FEEDBACK: anything about that answer or the same request -- a correction, complaint, comment, \
+question about it, or a change to make (swap a dish, change portions, cost, quantities, diet, days, \
+amounts). Even a request phrased as a question ("can you swap X for Y?") is FEEDBACK. A reply that \
+approves AND asks for any change ("great, but less salt") is FEEDBACK.
+- NEW: a different task or topic that has nothing to do with this request.
+
+Examples (for a lunch-menu request):
+"make it vegetarian" -> FEEDBACK
+"the portions look too big" -> FEEDBACK
+"can you swap the curry for something milder?" -> FEEDBACK
+"love it, but add a soup on Friday" -> FEEDBACK
+"too expensive" -> FEEDBACK
+"I'm really happy with this one, let's hear from the others" -> CONTINUE
+"that works for me" -> CONTINUE
+"nice job, nothing to change" -> CONTINUE
+"I think we've heard enough, let's end it there" -> STOP
+"now plan a holiday party for the staff" -> NEW
+"what's the weather tomorrow?" -> NEW
+
+If unsure, answer FEEDBACK. Reply with exactly one word: CONTINUE, STOP, FEEDBACK or NEW."""
+
+
+def _classify_reply_at_pause(text: str, question: str, answered_key: str | None) -> str:
+    """What the user's reply at a pause means, when _quick_pause_reply
+    couldn't tell: 'continue' (approval -> next specialist), 'stop' (end
+    the round), 'feedback' (-> that specialist revises its answer) or 'new'
+    (a new request -> drop the round, route it fresh). When the check can't
+    be made, it's feedback: the user was just asked for feedback, so that's
+    the likelier reading.
+
+    Uses the classifier model tier. It needs a capable one: tried live,
+    llama3.2:1b got 5 of 12 sample replies wrong (often answering the
+    message instead of classifying it); qwen2.5:7b got all 12 right, and
+    all 16 of a later four-way set (approval in other words, "let's call it
+    a day", "I like it, though Tuesday needs a vegan option", ...)."""
+    try:
+        raw = llm_utils.chat_sync(
+            _feedback_check_prompt(question, _agent_name(answered_key)),
+            text,
+            temperature=0,
+            timeout=_CLASSIFIER_TIMEOUT_SECONDS,
+            ollama_model=llm_utils.CLASSIFIER_OLLAMA_MODEL,
+            openai_model=llm_utils.CLASSIFIER_LLM_MODEL,
+        )
+    except Exception:
+        logger.exception("Pause-reply check failed; treating the reply as feedback")
+        return "feedback"
+    verdict = (raw or "").strip().upper()
+    logger.info("Pause-reply check for %r -> %r", text[:60], verdict[:20])
+    for label in ("CONTINUE", "STOP", "NEW"):
+        if verdict.startswith(label):
+            return label.lower()
+    return "feedback"
+
+
+def _handoff_event(agent_key: str, text: str, max_words: int, conversant_records: list[dict]) -> UtteranceEvent:
+    """A public utterance in the convener's voice, addressed to the next
+    specialist. Public, so its answer is public and the other specialists
+    see the handoff; addressed, so only that specialist takes it as its
+    question (base_strategy_agent.py keeps it to answer on the grant that
+    follows). Carries the round's word budget like the user's own question."""
+    event = build_convener_text_event(_question_text(text, max_words))
+    if max_words:
+        max_words_feature = TextFeature()
+        max_words_feature.tokens = [Token(value=str(max_words))]
+        event.dialogEvent.features["maxWords"] = max_words_feature
+    target = _lookup_target_for_agent(agent_key, conversant_records)
+    event.to = To(speakerUri=target.speakerUri, serviceUrl=target.serviceUrl)
+    return event
+
+
+def _pause_events(speaker_uri: str, answer_text: str, conversant_records: list[dict],
+                  conv_id: str, state: dict) -> list:
+    """Close the speaker's turn and every other stale grant, then ask the
+    user for feedback on the answer just given."""
+    speaker_key = _agent_key_for_speaker_uri(speaker_uri, conversant_records)
+    state["last_key"] = speaker_key
+    state["last_answer"] = answer_text or ""
+    state["current"] = None
+    state["awaiting_user"] = True
+    _set_paused_round(conv_id, state)
+    next_key = state["remaining"][0] if state["remaining"] else None
+    logger.info("Round-robin: pausing for feedback on %s (next: %s)", speaker_key, next_key)
     revoke_event = RevokeFloorEvent(to=To(speakerUri=speaker_uri))
+    others = [e for e in _revoke_other_granted_specialists("", conversant_records)
+              if _normalize_id(e.to.speakerUri) != _normalize_id(speaker_uri)]
+    return [revoke_event, *others, build_convener_text_event(_pause_prompt_text(speaker_key, next_key))]
+
+
+def _give_turn(agent_key: str, text: str, conversant_records: list[dict], conv_id: str, state: dict) -> list:
+    """Hand one specialist the floor with `text` as its question."""
+    state["current"] = agent_key
+    state["awaiting_user"] = False
+    _set_paused_round(conv_id, state)
+    handoff = _handoff_event(agent_key, text, state["max_words"], conversant_records)
+    # The handoff goes BEFORE the grant: the specialist keeps it as its
+    # question while it waits, and answers it when the grant arrives. The
+    # other way round, it would answer the user's "continue" instead.
+    return [*_revoke_other_granted_specialists(agent_key, conversant_records),
+            handoff, *_turn_events(agent_key, conversant_records)]
+
+
+def _decide_for_user_reply_to_pause(text: str, routing_mode: str, conversant_records: list[dict],
+                                     conv_id: str, state: dict) -> list | None:
+    """The user answered a feedback pause. Returns the events that resume
+    (or end) the paused round, or None when the message isn't about the
+    paused round -- a direct address to one specialist, an invite, a new
+    request, or the round-robin box unticked -- and should be handled as a
+    fresh question."""
+    if routing_mode != "round_robin" or _fast_action_hint(text) is not None:
+        logger.info("User moved on from the paused round; handling as a fresh message")
+        _clear_paused_round(conv_id)
+        return None
+
+    invited = set(_invited_agent_keys_from_conversants(conversant_records))
+    state["remaining"] = [k for k in state["remaining"] if k in invited]
+
+    last_key = state.get("last_key")
+    kind = _quick_pause_reply(text) or _classify_reply_at_pause(text, state["question"], last_key)
+
+    if kind == "stop" or (kind == "continue" and not state["remaining"]):
+        logger.info("User ended the paused round")
+        _clear_paused_round(conv_id)
+        return [build_convener_text_event("OK, ending this round." if state["remaining"] else "Round complete.")]
+
+    if kind == "continue":
+        next_key = state["remaining"][0]
+        logger.info("Round-robin: continuing with %s (feedback so far: %d)", next_key, len(state["feedback"]))
+        return _give_turn(next_key, _handoff_text(state["question"], state["feedback"]),
+                          conversant_records, conv_id, state)
+
+    if kind == "new" or last_key not in invited:
+        logger.info("Reply at the pause is a new request; handling it fresh")
+        _clear_paused_round(conv_id)
+        return None
+
+    # Feedback on the answer just given: that specialist revises it.
+    feedback = text.strip()
+    earlier = list(state["feedback"])
+    state["feedback"].append(f"{feedback} (on the {_agent_name(last_key)}'s answer)")
+    logger.info("Round-robin: asking %s to revise its answer", last_key)
+    return _give_turn(last_key, _revision_text(state["question"], state.get("last_answer", ""), feedback, earlier),
+                      conversant_records, conv_id, state)
+
+
+def _decide_for_resumed_round_reply(speaker_uri: str, answer_text: str, conversant_records: list[dict],
+                                    conv_id: str, state: dict) -> list:
+    """A specialist replied in a round that has already paused once. The
+    floor manager's own round bookkeeping restarted when the user answered
+    the pause, so the convener's saved round decides what comes next: a
+    pause for feedback on this answer, whether it's a first answer or a
+    revision."""
+    revoke_event = RevokeFloorEvent(to=To(speakerUri=speaker_uri))
+    speaker_key = _agent_key_for_speaker_uri(speaker_uri, conversant_records)
+    if state.get("awaiting_user") or speaker_key != state.get("current"):
+        # Not the specialist whose turn it is (e.g. the answer to a private
+        # question asked during the pause): close its floor, leave the
+        # round as it is.
+        return [revoke_event]
+    state["remaining"] = [k for k in state["remaining"] if k != speaker_key]
+    return _pause_events(speaker_uri, answer_text, conversant_records, conv_id, state)
+
+
+def _decide_for_specialist_reply(speaker_uri: str, routing_mode: str, question_text: str, max_words: int,
+                                  round_turn_order: list[str], conversant_records: list[dict],
+                                  conv_id: str = "", answer_text: str = "") -> list:
+    revoke_event = RevokeFloorEvent(to=To(speakerUri=speaker_uri))
+
+    paused = _get_paused_round(conv_id) if routing_mode == "round_robin" else None
+    if paused is not None:
+        return _decide_for_resumed_round_reply(speaker_uri, answer_text, conversant_records, conv_id, paused)
 
     if routing_mode != "round_robin" or not question_text:
         # Full-sweep: each agent was already granted+asked up front (see
@@ -797,14 +1132,12 @@ def _decide_for_specialist_reply(speaker_uri: str, routing_mode: str, question_t
         key for key in agent_keys
         if _normalize_id(_find_speaker_uri_for_key(key, conversant_records)) not in already_spoken
     ]
-    if not remaining:
-        logger.info("Round-robin sequence complete")
-        return [revoke_event]
-
-    logger.info(f"Round-robin: advancing to next agent -> {remaining[0]}")
-    others = [e for e in _revoke_other_granted_specialists(remaining[0], conversant_records)
-              if _normalize_id(e.to.speakerUri) != _normalize_id(speaker_uri)]
-    return [revoke_event, *others, *_turn_events(remaining[0], conversant_records)]
+    # Pause for the user's feedback on this answer -- also after the last
+    # specialist, so every answer can be revised. The round is saved here,
+    # since the user's reply restarts the floor manager's own round
+    # bookkeeping.
+    state = {"question": question_text, "max_words": max_words, "remaining": remaining, "feedback": []}
+    return _pause_events(speaker_uri, answer_text, conversant_records, conv_id, state)
 
 
 def _is_guest_record(record: dict) -> bool:
@@ -886,12 +1219,14 @@ def _reports_an_issue(reason: str) -> bool:
     return bool(_FLOOR_REQUEST_ISSUE_RE.search(reason))
 
 
-def _decide_floor_request(event, conversant_records: list[dict]) -> list:
+def _decide_floor_request(event, conversant_records: list[dict], conv_id: str = "") -> list:
     """A delegated requestFloor (OFP 1.1.1 section 1.19: it "should receive a
     grantFloor or revokeFloor event in response"). The request's `to` names
     who wants the floor; its `reason` says why. Grant when the reason reports
     a problem worth interrupting for -- the @issueDetected token with a
-    description, or a plain-prose problem report -- otherwise revoke."""
+    description, or a plain-prose problem report -- otherwise revoke. A
+    grant is remembered, so what the agent then says is taken as the issue
+    and put to the user (see _sentinel_alert_events)."""
     to = _field(event, "to", None)
     requester = (_field(to, "speakerUri", "") or _field(to, "serviceUrl", "") or "") if to is not None else ""
     if not requester:
@@ -901,9 +1236,520 @@ def _decide_floor_request(event, conversant_records: list[dict]) -> list:
     target = _to_for_conversant(requester, conversant_records)
     if _reports_an_issue(reason):
         logger.info("Granting floor to %s (reason: %s)", requester, reason)
+        _note_issue_grant(conv_id, target)
         return [GrantFloorEvent(to=target, reason=reason)]
     logger.info("Declining floor request from %s (reason: %r)", requester, reason)
     return [RevokeFloorEvent(to=target, reason=f"declined: {reason or 'no reason given'}")]
+
+
+# --- Sentinel alerts: the user decides --------------------------------------
+#
+# A sentinel (or any agent) granted the floor for an issue explains it in its
+# next utterance. That alert goes to the user, who decides: send it to the
+# Menu Designer, which revises the menu to fix it, or override it and keep
+# the menu as it is. While the decision is open, the user's next message is
+# read as the answer (_decide_for_user_reply_to_alert); anything that isn't
+# a yes or no to it drops the alert and is handled as usual.
+#
+# With several alerts open the user can decide each on its own ("override
+# the recall alert"): decisions are kept per kind, the user is asked again
+# about the ones still open, and nothing is sent to the Menu Designer until
+# every alert is decided.
+#
+# conv_id -> {"granted": {normalized ids of agents granted the floor for an
+# issue, not yet heard from}, "alerts": [alert texts awaiting the user],
+# "kinds": ["allergy alert", ...] (one per alert), "decisions": {kind:
+# "send"|"override"} made so far, "notes": [the user's notes for the fix],
+# "question", "max_words", "updated"}
+_sentinel_issues: dict[str, dict] = {}
+# conv_id -> (time, the Menu Designer's latest answer): quoted back to it
+# when it's asked to revise the menu for an alert.
+_last_menus: dict[str, tuple[float, str]] = {}
+_sentinel_issues_lock = threading.Lock()
+
+_ALERT_KIND_RE = re.compile(r"^\s*([A-Z][\w &/-]{0,30}?) alert:")
+
+
+def _target_ids(target: To) -> set:
+    return {i for i in (_normalize_id(target.speakerUri or ""), _normalize_id(target.serviceUrl or "")) if i}
+
+
+def _issue_state(conv_id: str) -> dict:
+    """Caller holds _sentinel_issues_lock. Expired state is started afresh."""
+    state = _sentinel_issues.get(conv_id)
+    if state is None or time.time() - state["updated"] > PAUSED_ROUND_TTL_S:
+        state = {"granted": set(), "alerts": [], "kinds": [], "decisions": {}, "notes": [],
+                 "question": "", "max_words": 0}
+        _sentinel_issues[conv_id] = state
+    state["updated"] = time.time()
+    return state
+
+
+def _note_issue_grant(conv_id: str, target: To) -> None:
+    with _sentinel_issues_lock:
+        _issue_state(conv_id)["granted"] |= _target_ids(target)
+
+
+def _take_issue_grant(conv_id: str, speaker_uri: str, conversant_records: list[dict]) -> bool:
+    """Whether this speaker was granted the floor for an issue (and hasn't
+    spoken since); forgets the grant."""
+    ids = _target_ids(_to_for_conversant(speaker_uri, conversant_records)) | {_normalize_id(speaker_uri)}
+    with _sentinel_issues_lock:
+        state = _sentinel_issues.get(conv_id)
+        if not state or not (state["granted"] & ids):
+            return False
+        state["granted"] -= ids
+        return True
+
+
+def _pending_alerts(conv_id: str) -> dict | None:
+    with _sentinel_issues_lock:
+        state = _sentinel_issues.get(conv_id)
+        if not state or not state["alerts"] or time.time() - state["updated"] > PAUSED_ROUND_TTL_S:
+            return None
+        return {k: (list(v) if isinstance(v, (list, set)) else dict(v) if isinstance(v, dict) else v)
+                for k, v in state.items()}
+
+
+def _clear_pending_alerts(conv_id: str) -> None:
+    with _sentinel_issues_lock:
+        state = _sentinel_issues.get(conv_id)
+        if state:
+            state["alerts"], state["kinds"], state["decisions"], state["notes"] = [], [], {}, []
+
+
+def _record_alert_decisions(conv_id: str, decisions: dict, note: str) -> None:
+    """Some of the open alerts are decided, others not yet."""
+    with _sentinel_issues_lock:
+        state = _issue_state(conv_id)
+        state["decisions"].update(decisions)
+        if note:
+            state["notes"].append(note)
+
+
+def _note_menu(conv_id: str, text: str) -> None:
+    if not text:
+        return
+    now = time.time()
+    with _sentinel_issues_lock:
+        _last_menus[conv_id] = (now, text)
+        for key in [k for k, (t, _) in _last_menus.items() if now - t > PAUSED_ROUND_TTL_S]:
+            _last_menus.pop(key, None)
+
+
+def _last_menu(conv_id: str) -> str:
+    with _sentinel_issues_lock:
+        entry = _last_menus.get(conv_id)
+    return entry[1] if entry and time.time() - entry[0] <= PAUSED_ROUND_TTL_S else ""
+
+
+def _alert_kind(text: str) -> str:
+    match = _ALERT_KIND_RE.match(text or "")
+    return f"{match.group(1).lower()} alert" if match else "sentinel alert"
+
+
+def _alerts_phrase(kinds: list[str]) -> str:
+    """'the allergy alert', 'the allergy and food recall alerts'."""
+    kinds = list(dict.fromkeys(kinds)) or ["sentinel alert"]
+    if len(kinds) == 1:
+        return f"the {kinds[0]}"
+    return "the " + " and ".join(k.removesuffix(" alert") for k in kinds) + " alerts"
+
+
+def _alert_prompt_text(kinds: list[str], alert_count: int) -> str:
+    """Kept in sync by hand with cafeteria-ops.html's SENTINEL_DECISION_RE."""
+    it = "it" if alert_count == 1 else "them"
+    text = (f"Send {_alerts_phrase(kinds)} to the {_agent_name('menu_designer')} to revise the menu, "
+            f"or override {it} and keep the menu as it is?")
+    if len(set(kinds)) > 1:
+        text += " You can also decide on each one separately."
+    return text
+
+
+def _sentinel_alert_events(alert_text: str, round_question: str, round_max_words: int,
+                           conversant_records: list[dict], conv_id: str) -> list:
+    """An agent granted the floor for an issue has explained it: hold the
+    alert and ask the user what to do with it. Nothing to ask when the Menu
+    Designer isn't on the floor -- the alert just stands, as before."""
+    if "menu_designer" not in _invited_agent_keys_from_conversants(conversant_records):
+        return []
+    paused = _get_paused_round(conv_id)
+    with _sentinel_issues_lock:
+        state = _issue_state(conv_id)
+        state["alerts"].append(alert_text)
+        state["kinds"].append(_alert_kind(alert_text))
+        state["decisions"].pop(_alert_kind(alert_text), None)  # a fresh alert is asked about afresh
+        # The round's own question: in a resumed round-robin round the floor
+        # manager's "round question" is the user's reply ("continue").
+        state["question"] = (paused or {}).get("question") or round_question
+        state["max_words"] = (paused or {}).get("max_words") or round_max_words
+        # ask only about the alerts not decided yet
+        open_kinds = [k for k in state["kinds"] if k not in state["decisions"]]
+        prompt = _alert_prompt_text(open_kinds, len(open_kinds))
+    logger.info("Sentinel alert held for the user's decision (%s)", _alert_kind(alert_text))
+    return [build_convener_text_event(prompt)]
+
+
+_ALERT_SEND_RE = re.compile(
+    r"(yes|yeah|yep|sure|go ahead|do it|please do|"
+    r"(send|forward|pass)( it| them| that| this| both| both of them| them all| all of them)?( the( [\w-]+){0,3} alerts?)?( on| along)?"
+    r"( to( the)? menu designer)?( to (fix|revise)( it| them| the menu)?)?|"
+    r"(revise|fix|update|change)( it| them| the menu| the dishes)?|"
+    r"(let|have|ask) the menu designer (fix|revise|update)( it| them| the menu)?)",
+    re.IGNORECASE,
+)
+_ALERT_OVERRIDE_RE = re.compile(
+    r"(no|nope|nah|no thanks|"
+    r"(override|ignore|dismiss|skip|drop)( it| them| that| this| both| both of them| them all| all of them)?( the( [\w-]+){0,3} alerts?)?|"
+    r"(keep|leave)( it| the menu)?( as it is| as is| unchanged)?|"
+    r"(it'?s|that'?s|the menu is) fine( as it is| as is)?|not needed|never ?mind)",
+    re.IGNORECASE,
+)
+
+
+def _quick_alert_reply(text: str) -> str | None:
+    """'send', 'override', or None (the LLM decides)."""
+    t = (text or "").replace("’", "'").lower()
+    t = re.sub(r"[.,!?;:]+", " ", t)
+    t = re.sub(r"\b(please|thanks|thank you|just)\b", " ", t)
+    t = " ".join(t.split())
+    t = re.sub(r"^(ok(ay)?|alright)\s+(?=\S)", "", t)
+    if not t:
+        return None
+    if _ALERT_SEND_RE.fullmatch(t):
+        return "send"
+    if _ALERT_OVERRIDE_RE.fullmatch(t):
+        return "override"
+    return None
+
+
+def _alert_reply_prompt(alerts: list[str]) -> str:
+    quoted = "\n".join(f"- {a.strip()[:600]}" for a in alerts)
+    return f"""You help run a cafeteria-planning discussion.
+A sentinel agent flagged a problem with the proposed menu:
+{quoted}
+
+The user was asked: send the alert to the Menu Designer so it revises the menu, or override it \
+and keep the menu as it is? Classify the user's reply:
+- SEND: yes, fix it, revise the menu -- possibly with instructions for the fix ("send it, but keep the \
+salmon", "swap the pesto for something nut-free").
+- OVERRIDE: no, ignore the alert, keep the menu as it is ("we label allergens on the line anyway", \
+"that's not a concern for us"). Any reply that brushes the alert off ("doesn't matter", "not worried \
+about it") is OVERRIDE.
+- OTHER: something that doesn't answer this question -- a new request, or a comment on something else.
+
+If unsure, answer OTHER. Reply with exactly one word: SEND, OVERRIDE or OTHER."""
+
+
+def _classify_alert_reply(text: str, alerts: list[str]) -> str:
+    """'send' | 'override' | 'other' for a reply _quick_alert_reply can't
+    place. When the check can't be made it's 'other': the alert is dropped
+    and the message handled as usual, rather than changing the menu on a
+    guess."""
+    try:
+        raw = llm_utils.chat_sync(
+            _alert_reply_prompt(alerts),
+            text,
+            temperature=0,
+            timeout=_CLASSIFIER_TIMEOUT_SECONDS,
+            ollama_model=llm_utils.CLASSIFIER_OLLAMA_MODEL,
+            openai_model=llm_utils.CLASSIFIER_LLM_MODEL,
+        )
+    except Exception:
+        logger.exception("Alert-reply check failed; handling the reply as a new message")
+        return "other"
+    verdict = (raw or "").strip().upper()
+    logger.info("Alert-reply check for %r -> %r", text[:60], verdict[:20])
+    for label in ("SEND", "OVERRIDE"):
+        if verdict.startswith(label):
+            return label.lower()
+    return "other"
+
+
+_ALERT_SEND_WORDS = {"send", "forward", "pass", "fix", "revise"}
+_ALERT_OVERRIDE_WORDS = {"override", "ignore", "dismiss", "skip", "drop"}
+_ALERT_CLAUSE_FILLER = {"the", "a", "alert", "alerts", "one", "sentinel", "sentinel's", "to", "menu",
+                        "designer", "it", "on", "along", "for", "revising", "and", "but", "then"}
+_ALERT_CLAUSE_SPLIT_RE = re.compile(r"[,;]+|\b(?:and|but|then)\b")
+_ALERT_MENTION_RE = re.compile(r"\bthe ((?:[\w-]+ ){0,3}?)(?:alerts?|sentinel)\b")
+
+
+def _kind_stems(kind: str) -> set:
+    """'food recall alert' -> {'recal'}: what a mention of the kind looks like
+    ('recall', 'recalled'). 'allergy' -> {'aller'} also covers 'allergen'."""
+    return {w[:5] for w in kind.lower().split() if len(w) >= 5 and w != "alert"}
+
+
+def _kinds_in(words: list[str], kinds: list[str]) -> list[str]:
+    return [k for k in kinds if any(w[:5] in _kind_stems(k) for w in words if len(w) >= 5)]
+
+
+def _normalize_alert_reply(text: str) -> str:
+    t = (text or "").replace("’", "'").lower()
+    t = re.sub(r"\b(please|thanks|thank you|just)\b", " ", t)
+    return t
+
+
+def _quick_alert_decisions(text: str, kinds: list[str]) -> dict | None:
+    """'override the recall alert', 'send the allergy one and ignore the
+    recall alert' -> {kind: 'send'|'override'}. Each clause must name an
+    action and an open alert and nothing else; otherwise None."""
+    kind_words = {w for k in kinds for w in k.lower().split()}
+    decisions = {}
+    for clause in _ALERT_CLAUSE_SPLIT_RE.split(_normalize_alert_reply(text)):
+        words = re.findall(r"[\w']+", clause)
+        if not words:
+            continue
+        actions = {"send" for w in words if w in _ALERT_SEND_WORDS} | \
+                  {"override" for w in words if w in _ALERT_OVERRIDE_WORDS}
+        mentioned = _kinds_in(words, kinds)
+        if len(actions) != 1 or not mentioned:
+            return None
+        leftover = [w for w in words
+                    if w not in _ALERT_SEND_WORDS | _ALERT_OVERRIDE_WORDS | _ALERT_CLAUSE_FILLER | kind_words
+                    and not _kinds_in([w], kinds)]
+        if leftover:
+            return None
+        action = actions.pop()
+        for kind in mentioned:
+            decisions[kind] = action
+    return decisions or None
+
+
+def _names_other_alert(text: str, kinds: list[str]) -> bool:
+    """'override the recall alert' while only the allergy alert is open: the
+    reply names an alert that isn't open, so it can't be a yes/no to all."""
+    for match in _ALERT_MENTION_RE.finditer(_normalize_alert_reply(text)):
+        words = match.group(1).split()
+        if words and not _kinds_in(words, kinds) and not set(words) <= {"both", "two", "these", "those"}:
+            return True
+    return False
+
+
+# Words in an alert that don't say which dish or ingredient it's about.
+_ALERT_GENERIC_WORDS = {
+    "alert", "alerts", "these", "this", "that", "items", "item", "contain", "contains", "severe",
+    "label", "them", "they", "offer", "swap", "active", "with", "from", "menu", "dish", "dishes",
+    "day", "fda", "ingredient", "ingredients", "found", "flagged", "involved", "and", "the", "for",
+    "are", "has", "have", "its", "not", "our", "you", "your", "or", "is", "in", "on", "of", "a", "an",
+}
+_ALL_ALERTS_WORDS = {"both", "all", "either", "neither", "everything", "every", "each"}
+
+
+def _alert_word(word: str) -> str:
+    word = word.lower()
+    return word[:-1] if len(word) > 3 and word.endswith("s") else word
+
+
+def _alert_words_match(a: str, b: str) -> bool:
+    return a == b or (len(a) >= 5 and len(b) >= 5 and a[:5] == b[:5])
+
+
+def _alerts_mentioned(text: str, alerts: list[str], kinds: list[str]) -> set:
+    """The open alerts the reply names: by kind ('recall') or by a dish or
+    ingredient only that alert flagged ('pesto', 'nut')."""
+    vocab = {}
+    for kind in dict.fromkeys(kinds):
+        body = " ".join(a for a, k in zip(alerts, kinds) if k == kind) + " " + kind
+        vocab[kind] = {_alert_word(w) for w in re.findall(r"[a-zA-Z]{3,}", body)} - _ALERT_GENERIC_WORDS
+    reply = {_alert_word(w) for w in re.findall(r"[a-zA-Z]{3,}", text or "")} - _ALERT_GENERIC_WORDS
+    mentioned = set()
+    for kind, words in vocab.items():
+        own = {w for w in words
+               if not any(_alert_words_match(w, o) for other, ws in vocab.items() if other != kind for o in ws)}
+        if any(_alert_words_match(r, w) for r in reply for w in own):
+            mentioned.add(kind)
+    return mentioned
+
+
+def _alert_decision_prompt(alerts: list[str], kinds: list[str], kind: str) -> str:
+    """Asks about ONE of several open alerts -- a small model keeps them
+    apart far better one at a time than asked to label them all at once."""
+    this = "\n".join(a.strip()[:600] for a, k in zip(alerts, kinds) if k == kind)
+    others = "\n".join(f"- {a.strip()[:300]}" for a, k in zip(alerts, kinds) if k != kind)
+    return f"""You help run a cafeteria-planning discussion.
+Sentinel agents flagged problems with the proposed menu. The user was asked, for each alert: send it to \
+the Menu Designer so it revises the menu, or override it and keep the menu as it is? They may answer \
+for all the alerts at once ("fix them", "ignore both") or for each separately.
+
+THE ALERT YOU ARE ASKED ABOUT (the {kind}):
+{this}
+
+The other alerts, which you are NOT asked about:
+{others}
+
+What does the user's reply say about THE {kind.upper()} only? A dish or ingredient belongs to the alert \
+that names it, so a part of the reply about another alert's dishes says nothing about this one.
+- SEND: fix this alert -- replace or remove a dish it flagged ("get rid of the ..."), revise the menu \
+for it -- possibly with instructions for the fix. Also SEND for "fix them all", "fix both".
+- OVERRIDE: ignore this alert, keep a dish it flagged ("keep the ..."), brush it off ("doesn't \
+matter", "we label them anyway"), or say the problem doesn't apply to them ("our supplier isn't \
+affected", "none of our kids has that allergy"). Also OVERRIDE for "ignore both".
+- UNDECIDED: the reply is only about the other alerts, or doesn't say what to do with this one. \
+If the reply doesn't mention this alert, a dish or ingredient it flagged, or all the alerts together \
+("both", "them all"), it is UNDECIDED -- never SEND or OVERRIDE.
+- OTHER: the reply isn't an answer about the alerts at all (a new request, a question, a comment on \
+something else).
+
+Reply with exactly one word: SEND, OVERRIDE, UNDECIDED or OTHER."""
+
+
+def _classify_alert_decisions(text: str, alerts: list[str], kinds: list[str]) -> dict | None:
+    """{kind: 'send'|'override'} for the alerts the reply decides, or None
+    when it decides none of them (or the check can't be made). One check
+    per alert."""
+    decisions = {}
+    for kind in dict.fromkeys(kinds):
+        try:
+            raw = llm_utils.chat_sync(
+                _alert_decision_prompt(alerts, kinds, kind),
+                text,
+                temperature=0,
+                timeout=_CLASSIFIER_TIMEOUT_SECONDS,
+                ollama_model=llm_utils.CLASSIFIER_OLLAMA_MODEL,
+                openai_model=llm_utils.CLASSIFIER_LLM_MODEL,
+            )
+        except Exception:
+            logger.exception("Alert-decision check failed; handling the reply as a new message")
+            return None
+        verdict = (raw or "").strip().upper()
+        logger.info("Alert-decision check (%s) for %r -> %r", kind, text[:60], verdict[:20])
+        for label in ("SEND", "OVERRIDE"):
+            if verdict.startswith(label):
+                decisions[kind] = label.lower()
+    # A small model tends to carry a decision over to an alert the reply
+    # never mentions; when the reply names some alerts and not "both"/"all",
+    # only those are decided -- the user is asked again about the rest.
+    mentioned = _alerts_mentioned(text, alerts, kinds)
+    words = set(re.findall(r"[a-z]+", (text or "").lower()))
+    if mentioned and not words & _ALL_ALERTS_WORDS:
+        decisions = {k: v for k, v in decisions.items() if k in mentioned}
+    return decisions or None
+
+
+def _alert_decisions(text: str, alerts: list[str], kinds: list[str]) -> tuple[dict, bool] | None:
+    """What the reply decides for the open alerts: ({kind: 'send'|'override'},
+    whether the LLM decided), or None if it isn't an answer to them."""
+    open_kinds = list(dict.fromkeys(kinds))
+    # alerts named one by one first: "send the allergy alert" decides only it
+    per_kind = _quick_alert_decisions(text, open_kinds)
+    if per_kind:
+        return per_kind, False
+    if not _names_other_alert(text, open_kinds):
+        quick = _quick_alert_reply(text)
+        if quick:
+            return {k: quick for k in open_kinds}, False
+    if len(open_kinds) == 1:
+        verdict = _classify_alert_reply(text, alerts)
+        return None if verdict == "other" else ({open_kinds[0]: verdict}, True)
+    decisions = _classify_alert_decisions(text, alerts, kinds)
+    return (decisions, True) if decisions else None
+
+
+def _alert_revision_text(question: str, previous_menu: str, alerts: list[str], note: str) -> str:
+    """Asks the Menu Designer to revise its menu for the sentinel alerts the
+    user sent it. Doesn't open with its name (the scope check)."""
+    menu = previous_menu.strip()
+    if len(menu) > _MAX_QUOTED_ANSWER_CHARS:
+        menu = menu[:_MAX_QUOTED_ANSWER_CHARS].rstrip() + " …"
+    text = ("Please revise your menu to fix the problems below, which a sentinel flagged and the user "
+            "asked you to fix. Replace or change only the dishes involved; keep the rest of the menu. "
+            "Give the full revised menu, not just the changes.\n\n"
+            f"The question for this round: {question}\n\n"
+            f"Your previous menu:\n{menu or '(see your last menu above)'}\n\n"
+            "The problems flagged:\n" + "\n".join(a.strip() for a in alerts))
+    if note:
+        text += f"\n\nThe user's note: {note}"
+    return text
+
+
+def _decide_for_user_reply_to_alert(text: str, routing_mode: str, conversant_records: list[dict],
+                                    conv_id: str, pending: dict) -> list | None:
+    """The user answered a sentinel alert -- or some of several: send each
+    to the Menu Designer (-> it revises the menu) or override it. While some
+    alerts are still undecided the user is asked again about those; once all
+    are decided the ones sent go to the Menu Designer together. None when
+    the message isn't an answer: the alerts are dropped and the message
+    handled as usual. The acknowledgements are kept in sync by hand with
+    cafeteria-ops.html's ALERT_SENT_RE / ALERT_QUEUED_RE /
+    ALERT_OVERRIDDEN_RE, which label each alert in the plan."""
+    earlier = dict(pending.get("decisions") or {})
+    all_kinds = list(dict.fromkeys(pending["kinds"]))
+    open_kinds = [k for k in all_kinds if k not in earlier]
+    open_alerts = [a for a, k in zip(pending["alerts"], pending["kinds"]) if k in open_kinds]
+    open_alert_kinds = [k for k in pending["kinds"] if k in open_kinds]
+
+    result = _alert_decisions(text, open_alerts, open_alert_kinds) if open_kinds else None
+    new = {k: v for k, v in (result[0] if result else {}).items() if k in open_kinds}
+    if not new:
+        _clear_pending_alerts(conv_id)
+        logger.info("Reply to the sentinel alert isn't a decision on it; dropping the alert")
+        return None
+    note = text.strip() if result[1] and "send" in new.values() else ""
+    decisions = {**earlier, **new}
+    newly_overridden = [k for k in open_kinds if new.get(k) == "override"]
+    newly_sent = [k for k in open_kinds if new.get(k) == "send"]
+    still_open = [k for k in open_kinds if k not in decisions]
+    events = []
+
+    if still_open:
+        _record_alert_decisions(conv_id, new, note)
+        logger.info("User decided %s; still open: %s", new, still_open)
+        if newly_overridden:
+            events.append(build_convener_text_event(f"OK, overriding {_alerts_phrase(newly_overridden)}."))
+        if newly_sent:
+            events.append(build_convener_text_event(
+                f"OK, {_alerts_phrase(newly_sent)} will go to the Menu Designer."))
+        still_count = sum(1 for k in pending["kinds"] if k in still_open)
+        events.append(build_convener_text_event(_alert_prompt_text(still_open, still_count)))
+        return events
+
+    _clear_pending_alerts(conv_id)
+    notes = [*pending.get("notes", []), *([note] if note else [])]
+    sent = [k for k in all_kinds if decisions.get(k) == "send"]
+    paused = _get_paused_round(conv_id)
+
+    if not sent:
+        phrase = _alerts_phrase(newly_overridden)
+        logger.info("User overrode %s", phrase)
+        events.append(build_convener_text_event(f"OK, overriding {phrase} -- the menu stays as it is."))
+        if paused and paused.get("awaiting_user"):
+            # back to the round-robin pause the alert interrupted
+            next_key = paused["remaining"][0] if paused["remaining"] else None
+            events.append(build_convener_text_event(_pause_prompt_text(paused.get("last_key"), next_key)))
+        return events
+
+    if newly_overridden:
+        events.append(build_convener_text_event(f"OK, overriding {_alerts_phrase(newly_overridden)}."))
+    if "menu_designer" not in _invited_agent_keys_from_conversants(conversant_records):
+        return [*events,
+                build_convener_text_event("The Menu Designer isn't on the floor, so the menu can't be revised.")]
+
+    phrase = _alerts_phrase(sent)
+    logger.info("User sent %s to the Menu Designer", phrase)
+    question = pending.get("question") or text
+    max_words = pending.get("max_words") or MAX_RESPONSE_WORDS
+    sent_alerts = [a for a, k in zip(pending["alerts"], pending["kinds"]) if k in sent]
+    revision = _alert_revision_text(question, _last_menu(conv_id), sent_alerts, " ".join(notes))
+    events.append(build_convener_text_event(f"Sending {phrase} to the Menu Designer to revise the menu."))
+    if routing_mode == "round_robin":
+        # The revision is a turn in the round: the Menu Designer's revised
+        # menu gets a feedback pause like any answer, then the round goes on.
+        state = paused or {"question": question, "max_words": max_words, "remaining": [], "feedback": []}
+        state["feedback"].append(f"fix {phrase} (sent to the Menu Designer)")
+        return [*events, *_give_turn("menu_designer", revision, conversant_records, conv_id, state)]
+    handoff = _handoff_event("menu_designer", revision, max_words, conversant_records)
+    return [*events, *_revoke_other_granted_specialists("menu_designer", conversant_records),
+            handoff, *_turn_events("menu_designer", conversant_records)]
+
+
+def _dialog_text(dialog) -> str:
+    """The text feature of a dialog event, whether it arrived as openfloor
+    objects or plain dicts."""
+    features = _field(dialog, "features", {}) or {}
+    text_feature = _field(features, "text", None)
+    tokens = _field(text_feature, "tokens", []) or []
+    return " ".join(str(_field(t, "value", t) if not isinstance(t, str) else t) for t in tokens).strip()
 
 
 def _decide_delegated_utterance(event, conversation) -> list:
@@ -923,12 +1769,19 @@ def _decide_delegated_utterance(event, conversation) -> list:
 
     conversant_records = _conversant_records(conversation)
     speaker_kind = _classify_speaker(speaker_uri, conversant_records)
+    conv_id = _field(conversation, "id", "") or ""
     if speaker_kind == "guest":
         # A guest (an added agent, or a sentinel explaining an issue after
         # its floor request was granted) has had its say: nothing to route,
-        # and its turn is over, so close its floor.
+        # and its turn is over, so close its floor. An issue it was granted
+        # the floor for goes to the user to decide on.
         logger.info("Utterance from guest agent %s; revoking its floor", speaker_uri)
-        return [RevokeFloorEvent(to=_to_for_conversant(speaker_uri, conversant_records))]
+        revoke = RevokeFloorEvent(to=_to_for_conversant(speaker_uri, conversant_records))
+        alert_text = _dialog_text(dialog)
+        if alert_text and _take_issue_grant(conv_id, speaker_uri, conversant_records):
+            return [revoke, *_sentinel_alert_events(alert_text, round_question, round_max_words,
+                                                    conversant_records, conv_id)]
+        return [revoke]
 
     if not round_question:
         return []
@@ -936,8 +1789,11 @@ def _decide_delegated_utterance(event, conversation) -> list:
         logger.info("Utterance addressed to a guest agent; nothing to route")
         return []
     if speaker_kind == "specialist":
+        if _agent_key_for_speaker_uri(speaker_uri, conversant_records) == "menu_designer":
+            _note_menu(conv_id, _dialog_text(dialog))
         return _decide_for_specialist_reply(
-            speaker_uri, round_routing_mode, round_question, round_max_words, round_turn_order, conversant_records
+            speaker_uri, round_routing_mode, round_question, round_max_words, round_turn_order, conversant_records,
+            conv_id=conv_id, answer_text=_dialog_text(dialog),
         )
     private_key = _private_specialist_key(event, conversant_records)
     if private_key:
@@ -953,6 +1809,22 @@ def _decide_delegated_utterance(event, conversation) -> list:
         return [*_revoke_other_granted_specialists(private_key, conversant_records),
                 GrantFloorEvent(to=target),
                 UtteranceEvent(dialogEvent=relayed, to=To(speakerUri=target.speakerUri, serviceUrl=target.serviceUrl, private=True))]
+    pending_alerts = _pending_alerts(conv_id)
+    if pending_alerts is not None:
+        decided = _decide_for_user_reply_to_alert(round_question, round_routing_mode, conversant_records,
+                                                  conv_id, pending_alerts)
+        if decided is not None:
+            return decided
+    paused = _get_paused_round(conv_id)
+    if paused is not None:
+        if paused.get("awaiting_user"):
+            resumed = _decide_for_user_reply_to_pause(round_question, round_routing_mode, conversant_records, conv_id, paused)
+            if resumed is not None:
+                return resumed
+        else:
+            # The user spoke while a specialist was still answering: a new
+            # question, which replaces the paused round.
+            _clear_paused_round(conv_id)
     return _decide_for_human_utterance(round_question, round_routing_mode, round_max_words, conversant_records)
 
 
@@ -1004,7 +1876,9 @@ def handle_envelope_json(json_payload: str) -> str:
             # reason (_decide_floor_request); utterances on content
             # (_decide_delegated_utterance).
             if event_type == "requestFloor":
-                out_envelope.events = _decide_floor_request(event, _conversant_records(getattr(in_envelope, "conversation", None)))
+                conversation = getattr(in_envelope, "conversation", None)
+                out_envelope.events = _decide_floor_request(event, _conversant_records(conversation),
+                                                            conv_id=_field(conversation, "id", "") or "")
             elif event_type in ("invite", "uninvite", "grantFloor", "revokeFloor"):
                 out_envelope.events = [event]
             elif event_type == "utterance":

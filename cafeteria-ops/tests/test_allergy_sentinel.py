@@ -262,5 +262,95 @@ class EnvelopeTests(unittest.TestCase):
         self.assertEqual(events, [])
 
 
+class OverrideTests(unittest.TestCase):
+    """What the user overrides isn't raised again in the conversation."""
+
+    _send = EnvelopeTests._send
+    _grant = EnvelopeTests._grant
+    _utterance = staticmethod(EnvelopeTests._utterance)
+    _texts = staticmethod(EnvelopeTests._texts)
+    TO_ME = EnvelopeTests.TO_ME
+
+    OVERRIDDEN = "OK, overriding the allergy alert -- the menu stays as it is."
+
+    def _flag(self, menu, speaker=MENU_DESIGNER_URL):
+        """The alert raised for this menu, or "" when it raises none."""
+        events = self._send([self._utterance(speaker, menu)])
+        if not events:
+            return ""
+        self.assertEqual([e["eventType"] for e in events], ["requestFloor"])
+        return self._texts(self._grant())[0]
+
+    def _convener(self, text):
+        self.assertEqual(self._send([self._utterance(CONVENER_URL, text)]), [])
+
+    def setUp(self):
+        self.agent = AllergySentinelAgent()
+
+    def test_an_overridden_item_is_not_raised_on_a_new_menu(self):
+        self.assertIn("shrimp", self._flag("Thursday: Shrimp tacos"))
+        self._convener(self.OVERRIDDEN)
+        self.assertEqual(self._flag("Thursday: Shrimp tacos"), "")
+        # reworded and moved, as the Menu Designer does
+        self.assertEqual(self._flag("Day 2: Grilled shrimp soft tacos with lime slaw"), "")
+        self.assertEqual(self._flag("Shrimp soft tacos: 100g shrimps", RECIPE_URL), "")
+
+    def test_only_the_new_item_is_raised(self):
+        self._flag("Thursday: Shrimp tacos")
+        self._convener(self.OVERRIDDEN)
+        alert = self._flag("Thursday: Shrimp tacos\nFriday: Pesto pasta\nMonday: Crab cakes")
+        self.assertIn("Pesto pasta", alert)
+        self.assertIn("Crab cakes", alert)  # same allergen, another ingredient
+        self.assertNotIn("Shrimp", alert)
+
+    def test_the_same_dish_is_covered_when_its_recipe_names_another_ingredient(self):
+        self._flag("Monday: Pesto pasta salad")
+        self._convener(self.OVERRIDDEN)
+        self.assertEqual(self._flag("Pesto pasta: 20g pine nuts", RECIPE_URL), "")
+
+    def test_a_one_word_dish_name_is_too_vague_to_cover_another_ingredient(self):
+        self._flag("Thursday: Shrimp tacos")
+        self._convener(self.OVERRIDDEN)
+        self.assertIn("crab", self._flag("Tacos: 50g crab"))
+
+    def test_every_alert_open_when_the_user_overrides_is_covered(self):
+        self._flag("Thursday: Shrimp tacos")
+        self._flag("Chicken noodles: 10g peanuts", RECIPE_URL)  # second alert, same round
+        self._convener("OK, overriding the allergy and food recall alerts.")
+        self.assertEqual(self._flag("Monday: Peanut noodles\nTuesday: Shrimp salad"), "")
+
+    def test_overriding_another_alert_or_sending_this_one_is_not_an_override(self):
+        self._flag("Thursday: Shrimp tacos")
+        self._convener("OK, overriding the food recall alert.")
+        self._convener("Sending the allergy alert to the Menu Designer to revise the menu.")
+        self.assertIn("Shrimp", self._flag("Thursday: Shrimp tacos"))
+
+    def test_a_fix_asked_for_earlier_is_not_covered_by_a_later_override(self):
+        self._flag("Thursday: Shrimp tacos")
+        self._convener("Sending the allergy alert to the Menu Designer to revise the menu.")
+        self._flag("Thursday: Pesto pasta")
+        self._convener(self.OVERRIDDEN)
+        self.assertIn("Shrimp", self._flag("Thursday: Shrimp tacos"))
+
+    def test_a_restriction_stated_after_the_override_is_raised(self):
+        self._flag("Thursday: Shrimp tacos")
+        self._convener(self.OVERRIDDEN)
+        self._send([self._utterance(HUMAN_URI, "One more thing: no shellfish")])
+        self.assertIn("conflict with the request", self._flag("Thursday: Shrimp tacos"))
+        self._convener(self.OVERRIDDEN)  # overridden knowing that: settled
+        self.assertEqual(self._flag("Thursday: Shrimp tacos"), "")
+
+    def test_only_the_convener_can_report_an_override(self):
+        self._flag("Thursday: Shrimp tacos")
+        self._send([self._utterance(SHOPPING_URL, self.OVERRIDDEN)])
+        self.assertIn("Shrimp", self._flag("Thursday: Shrimp tacos"))
+
+    def test_another_conversation_is_not_affected(self):
+        self._flag("Thursday: Shrimp tacos")
+        self._convener(self.OVERRIDDEN)
+        self.agent._watch["other"] = {"restrictions": set(), "reported": []}
+        self.assertIn("shrimp", self.agent._build_alert("Thursday: Shrimp tacos", self.agent._watch["other"]))
+
+
 if __name__ == "__main__":
     unittest.main()

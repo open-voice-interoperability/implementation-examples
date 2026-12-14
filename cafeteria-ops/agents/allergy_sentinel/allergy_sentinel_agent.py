@@ -17,8 +17,13 @@ allergen-bearing ingredient isn't named anywhere in the conversation; the
 Recipe & Portion and Shopping List replies spell ingredients out, which is
 where most of its findings come from.
 
-Each finding is reported once per conversation, so it doesn't repeat itself
-as later specialists mention the same item.
+Each finding is reported once per menu, so it doesn't repeat itself as later
+specialists mention the same item; a new menu is checked afresh. Except for
+what the user overrode: once the convener acknowledges an override, the items
+in that alert -- the same ingredient, or the same dish for the same allergen
+-- are not raised again in the conversation. The one exception is a
+restriction stated later: overriding "shrimp is a severe allergen" doesn't
+cover "no shellfish" asked for afterwards.
 
 Getting the floor is a request/decision handshake (OFP 1.1.1 sections 1.19
 -1.21), with nothing sentinel-specific in the convener:
@@ -91,6 +96,13 @@ ISSUE_DETECTED_TOKEN = "@issueDetected"
 # Pesto ..."") quotes dishes; reacting to it would re-flag what the menu
 # already said. Sentinel alerts open with "<Kind> alert:".
 _SENTINEL_ALERT_RE = re.compile(r"^\s*[A-Z][\w &/-]{0,30} alert:")
+
+# The convener's acknowledgements of the user's decision on an alert ("OK,
+# overriding the allergy and food recall alerts."). Kept in sync by hand with
+# convener.py's _decide_for_user_reply_to_alert.
+_OVERRIDDEN_RE = re.compile(r"^\s*OK, overriding the (.+?) alerts?\b")
+_SENT_TO_MENU_DESIGNER_RE = re.compile(r"^\s*Sending the (.+?) alerts? to the Menu Designer\b")
+ALERT_KIND = "allergy"  # how the convener names this agent's alert
 
 # Flagged on every menu, restriction or not.
 SEVERE_ALLERGENS = ("peanut", "tree_nut", "shellfish", "sesame")
@@ -279,6 +291,25 @@ def _already_reported(allergen: str, item: str, reported: list) -> bool:
     return any(a == allergen and dish <= words for a, words in reported)
 
 
+def _ingredient_key(keyword: str) -> str:
+    """'Peanuts' and 'peanut' are the same ingredient."""
+    return keyword.lower().removesuffix("s")
+
+
+def _was_overridden(allergen: str, keyword: str, item: str, restricted: bool, overridden: list) -> bool:
+    """True when the user already overrode an alert about this ingredient, or
+    about this allergen in the same dish (the Menu Designer rewords dishes
+    from one menu to the next, so the ingredient is what stays the same). A
+    one-word dish ("Tacos") is too vague to match on. An override made
+    before the request ruled the allergen out doesn't count."""
+    dish = _dish_words(item)
+    return any(
+        o["allergen"] == allergen and (o["conflict"] or not restricted)
+        and (o["ingredient"] == _ingredient_key(keyword) or (len(dish) > 1 and dish <= o["words"]))
+        for o in overridden
+    )
+
+
 def _short(line: str, limit: int = 90) -> str:
     line = re.sub(r"\s+", " ", line).strip()
     return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
@@ -319,7 +350,10 @@ class AllergySentinelAgent(BaseStrategyAgent):
 
     def __init__(self):
         super().__init__()
-        # conv_id -> {"restrictions": set, "reported": [(allergen, words of the flagged item)]}
+        # conv_id -> {"restrictions": set, "reported": [(allergen, words of the flagged item)],
+        # "held": findings in an alert not sent yet, "asked": findings in the
+        # alert(s) the user is deciding on, "overridden": findings the user
+        # overrode (kept for the whole conversation)}
         self._watch: dict[str, dict] = {}
         self._watch_lock = threading.Lock()
         # conv_id -> {"alerts": [text, ...], "requested_at": float}: alerts
@@ -354,6 +388,8 @@ class AllergySentinelAgent(BaseStrategyAgent):
             port = self._port_of(speaker_uri)
             with self._watch_lock:
                 watch = self._watch.setdefault(conv_id, {"restrictions": set(), "reported": []})
+                if kind == "convener":
+                    self._note_decision(conv_id, text, watch)
                 if kind in ("human", "convener"):
                     # The request (or the convener relaying it) is where
                     # restrictions are stated; its own wording is never
@@ -363,7 +399,8 @@ class AllergySentinelAgent(BaseStrategyAgent):
                 if port not in MENU_SOURCE_PORTS:
                     return  # discussion of the menu, not the menu (see MENU_SOURCE_PORTS)
                 if port == MENU_DESIGNER_PORT:
-                    watch["reported"] = []  # a new menu: check it afresh
+                    # a new menu: check it afresh (what was overridden stays so)
+                    watch["reported"], watch["asked"] = [], []
                 alert = self._build_alert(text, watch)
             if alert:
                 self._hold_and_request(conv_id, alert, out_envelope)
@@ -396,6 +433,9 @@ class AllergySentinelAgent(BaseStrategyAgent):
         conv_id = getattr(getattr(in_envelope, "conversation", None), "id", "") or ""
         with self._watch_lock:
             pending = self._pending.pop(conv_id, None)
+            watch = self._watch.get(conv_id)
+            if pending and watch:
+                watch["asked"] = watch.get("asked", []) + watch.pop("held", [])
         if pending and pending["alerts"]:
             logger.info("[ALLERGY] floor granted in %s; explaining %d finding(s)", conv_id, len(pending["alerts"]))
             self._say(out_envelope, "\n".join(pending["alerts"]))
@@ -413,6 +453,7 @@ class AllergySentinelAgent(BaseStrategyAgent):
             return
         with self._watch_lock:
             pending = self._pending.pop(conv_id, None)
+            self._watch.get(conv_id, {}).pop("held", None)
         if pending and pending["alerts"]:
             logger.info("[ALLERGY] floor request turned down in %s (%s); dropping %d finding(s)",
                         conv_id, reason, len(pending["alerts"]))
@@ -420,6 +461,20 @@ class AllergySentinelAgent(BaseStrategyAgent):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _note_decision(conv_id: str, text: str, watch: dict) -> None:
+        """The convener says what the user decided on the alert. Caller holds
+        _watch_lock."""
+        overridden = _OVERRIDDEN_RE.match(text)
+        if overridden and ALERT_KIND in overridden.group(1):
+            items = watch.pop("asked", [])
+            watch.setdefault("overridden", []).extend(items)
+            logger.info("[ALLERGY] user overrode %d finding(s) in %s; not raising them again", len(items), conv_id)
+            return
+        sent = _SENT_TO_MENU_DESIGNER_RE.match(text)
+        if sent and ALERT_KIND in sent.group(1):
+            watch.pop("asked", None)
 
     def _speaker_kind(self, speaker_uri: str, in_envelope) -> str:
         """"human" | "convener" | "agent". The floor manager lists every
@@ -455,6 +510,9 @@ class AllergySentinelAgent(BaseStrategyAgent):
                 bucket = severe
             else:
                 continue
+            restricted = allergen in restrictions
+            if _was_overridden(allergen, keyword, line, restricted, watch.get("overridden", [])):
+                continue
             # Once per allergen and dish per menu: the peanut sauce in the
             # Chicken Satay is one finding whether the menu or the dish's
             # recipe mentions it, in whatever words (live: "satay" on the
@@ -470,6 +528,10 @@ class AllergySentinelAgent(BaseStrategyAgent):
             items = bucket.setdefault(allergen, [])
             if len(items) < self.MAX_ITEMS_PER_ALLERGEN:
                 items.append(f"{_short(line)} ({keyword})")
+                watch.setdefault("held", []).append({
+                    "allergen": allergen, "ingredient": _ingredient_key(keyword),
+                    "words": _words(line), "conflict": restricted,
+                })
 
         if not conflicts and not severe:
             return ""

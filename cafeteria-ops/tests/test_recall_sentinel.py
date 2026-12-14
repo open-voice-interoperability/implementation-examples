@@ -322,5 +322,53 @@ class FsisSnapshotSearchTests(unittest.TestCase):
         self.assertNotIn("error", d)
 
 
+class OverrideTests(unittest.TestCase):
+    """What the user overrides isn't raised again in the conversation."""
+
+    setUp = EnvelopeTests.setUp
+    _send = EnvelopeTests._send
+    _grant = EnvelopeTests._grant
+    _utterance = staticmethod(EnvelopeTests._utterance)
+    _texts = staticmethod(EnvelopeTests._texts)
+    TO_ME = EnvelopeTests.TO_ME
+
+    OVERRIDDEN = "OK, overriding the food recall alert -- the menu stays as it is."
+
+    def _flag(self, menu, speaker=MENU_DESIGNER_URL):
+        """The alert raised for this menu, or "" when it raises none."""
+        events = self._send([self._utterance(speaker, menu)])
+        if not events:
+            return ""
+        self.assertEqual([e["eventType"] for e in events], ["requestFloor"])
+        return self._texts(self._grant())[0]
+
+    def _convener(self, text):
+        self.assertEqual(self._send([self._utterance(CONVENER_URL, text)]), [])
+
+    def test_an_overridden_ingredient_is_not_raised_on_a_new_menu(self):
+        self.assertIn("Lettuce", self._flag("Monday: Tacos with lettuce"))
+        self._convener(self.OVERRIDDEN)
+        self.assertEqual(self._flag("Friday: Lettuce wraps with chicken"), "")
+        self.assertEqual(self._flag("Burger: 20g iceberg", RECIPE_URL), "")  # the same recall
+
+    def test_only_the_new_ingredient_is_raised(self):
+        self._flag("Monday: Tacos with lettuce")
+        self._convener("OK, overriding the allergy and food recall alerts.")
+        alert = self._flag("Monday: Tacos with lettuce\nTuesday: Nachos with jalapenos")
+        self.assertIn("H-1379-2026", alert)
+        self.assertNotIn("H-1286-2026", alert)
+
+    def test_overriding_another_alert_or_sending_this_one_is_not_an_override(self):
+        self._flag("Monday: Tacos with lettuce")
+        self._convener("OK, overriding the allergy alert.")
+        self._convener("Sending the food recall alert to the Menu Designer to revise the menu.")
+        self.assertIn("Lettuce", self._flag("Monday: Tacos with lettuce"))
+
+    def test_another_conversation_is_not_affected(self):
+        self._flag("Monday: Tacos with lettuce")
+        self._convener(self.OVERRIDDEN)
+        self.assertTrue(self.agent._check("other", "Monday: Tacos with lettuce")[0])
+
+
 if __name__ == "__main__":
     unittest.main()

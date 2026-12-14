@@ -924,7 +924,7 @@ class SentinelAlertDecisionTests(unittest.TestCase):
         events = self._user("override the recall alert")
         texts = [convener_text(e) for e in events]
         self.assertEqual(texts[0], "OK, overriding the food recall alert -- the menu stays as it is.")
-        self.assertIn("Any feedback on the Menu Designer's answer?", texts[1])
+        self.assertIn("Would you like to make any changes to this menu?", texts[1])
 
     def test_one_answer_for_all_still_decides_every_alert(self):
         self._two_alerts()
@@ -1007,7 +1007,7 @@ class SentinelAlertDecisionTests(unittest.TestCase):
         md = convener._lookup_target_for_agent("menu_designer", convener._conversant_records(self._conversation()))
         events = convener._decide_delegated_utterance(
             self._event(md.speakerUri, "Day 2: Lemon herb pasta", "yes"), self._conversation())
-        self.assertIn("Any feedback on the Menu Designer's answer?", convener_text(events[-1]))
+        self.assertIn("Would you like to make any changes to this menu?", convener_text(events[-1]))
         self.assertEqual(convener._last_menu("c1"), "Day 2: Lemon herb pasta")
 
     def test_send_outside_round_robin_grants_the_menu_designer(self):
@@ -1028,6 +1028,72 @@ class SentinelAlertDecisionTests(unittest.TestCase):
         self.alert_check.assert_called_once()
         self.assertIn("The user's note: send it, but keep a pasta on Day 2", convener_text(events[-2]))
 
+    def _menu_answer(self, waiting=(), text="Day 2: Pesto pasta"):
+        """The Menu Designer's answer in a round that's under way; `waiting`
+        are the agents that asked for the floor because of it."""
+        convener._set_paused_round("c1", {"question": "plan next week's lunches", "max_words": 120,
+                                          "remaining": ["recipe_portion"], "feedback": [], "last_key": None,
+                                          "current": "menu_designer", "awaiting_user": False})
+        records = convener._conversant_records(self._conversation())
+        speaker = convener._lookup_target_for_agent("menu_designer", records).speakerUri
+        event = self._event(speaker, text, "plan next week's lunches")
+        if waiting:
+            event.parameters["pendingFloorRequests"] = list(waiting)
+        return self._texts(convener._decide_delegated_utterance(event, self._conversation()))
+
+    @staticmethod
+    def _texts(events):
+        return [convener_text(e) for e in events if isinstance(e, convener.UtteranceEvent)]
+
+    MENU_QUESTION = ("Would you like to make any changes to this menu? Tell me what to change, or say \"continue\" "
+                     "to go on to the Recipe & Portion Specialist, or \"stop\" to end this round.")
+
+    def test_the_menu_question_is_asked_when_no_sentinel_wants_to_speak(self):
+        self.assertEqual(self._menu_answer(), [self.MENU_QUESTION])
+
+    def test_the_menu_question_waits_for_the_sentinels_and_their_alerts(self):
+        self.assertEqual(self._menu_answer([self.SENTINEL_URL, self.RECALL_URL]), [])
+        self._grant()
+        self._grant(self.RECALL_URL)
+        self.assertEqual(self._texts(self._sentinel_says()), [self.PROMPT])
+        texts = self._texts(self._sentinel_says(self.RECALL, url=self.RECALL_URL))
+        self.assertEqual(len(texts), 1)
+        self.assertTrue(texts[0].startswith("Send the allergy and food recall alerts"))
+        # decided: now the question, once
+        self.assertEqual(self._texts(self._user("override them")),
+                         ["OK, overriding the allergy and food recall alerts -- the menu stays as it is.",
+                          self.MENU_QUESTION])
+
+    def test_the_menu_question_is_asked_when_the_sentinels_are_turned_down(self):
+        from openfloor.events import RequestFloorEvent
+        self._menu_answer([self.SENTINEL_URL, self.RECALL_URL])
+        records = convener._conversant_records(self._conversation())
+        decline = lambda url: self._texts(convener._decide_floor_request(
+            RequestFloorEvent(to=convener.To(speakerUri=url), reason="more to add"), records, conv_id="c1"))
+        self.assertEqual(decline(self.SENTINEL_URL), [])  # the other one is still waiting
+        self.assertEqual(decline(self.RECALL_URL), [self.MENU_QUESTION])
+
+    def test_yes_to_the_menu_question_asks_what_to_change(self):
+        self._pause_on_menu()
+        for text in ("yes", "Yes, please!", "I'd like to make some changes"):
+            events = self._user(text)
+            self.assertEqual(self._texts(events), ["What would you like to change?"], text)
+            self.assertEqual(len(events), 1)  # nobody gets the floor yet
+        with patch.object(convener, "_classify_reply_at_pause", return_value="feedback"):
+            events = self._user("make Day 2 dairy-free")
+        self.assertEqual(events[-1].to.serviceUrl, convener.AGENTS["menu_designer"]["url"])
+        self.assertIn("make Day 2 dairy-free", convener_text(events[-2]))
+
+    def test_no_to_the_menu_question_goes_on_to_the_next_specialist(self):
+        for text in ("no", "No changes", "looks good", "continue"):
+            self._pause_on_menu()
+            self.assertEqual(self._user(text)[-1].to.serviceUrl, convener.AGENTS["recipe_portion"]["url"], text)
+
+    def test_yes_to_another_specialists_answer_is_still_approval(self):
+        self._pause_on_menu()
+        convener._paused_rounds["c1"].update(last_key="recipe_portion", remaining=["nutrition"])
+        self.assertEqual(self._user("yes")[-1].to.serviceUrl, convener.AGENTS["nutrition"]["url"])
+
     def test_override_keeps_the_menu_and_returns_to_the_pause(self):
         self._pause_on_menu()
         self._grant()
@@ -1035,7 +1101,7 @@ class SentinelAlertDecisionTests(unittest.TestCase):
         events = self._user("Override the alert")
         texts = [convener_text(e) for e in events]
         self.assertEqual(texts[0], "OK, overriding the allergy alert -- the menu stays as it is.")
-        self.assertIn("Any feedback on the Menu Designer's answer?", texts[1])
+        self.assertIn("Would you like to make any changes to this menu?", texts[1])
         self.assertFalse(any(isinstance(e, convener.GrantFloorEvent) for e in events))
         self.assertTrue(convener._paused_rounds["c1"]["awaiting_user"])
         self.assertIsNone(convener._pending_alerts("c1"))

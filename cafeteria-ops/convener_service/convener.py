@@ -759,7 +759,15 @@ def _decide_for_human_utterance(text: str, routing_mode: str, max_words: int, co
 # speak, in order], "feedback": [user comments so far], "last_key" /
 # "last_answer": the answer the pause is about, "current": key of the
 # specialist now holding the floor (None while waiting for the user),
-# "awaiting_user": bool, "updated": time}
+# "awaiting_user": bool, "held_for": {normalized ids of agents whose floor
+# requests must be dealt with before the pause's question is asked},
+# "updated": time}
+#
+# The Menu Designer's answer gets a direct question instead ("Would you like
+# to make any changes to this menu?"), which the page never answers by
+# itself: everything after it builds on the menu. The question comes last --
+# an agent that asked for the floor because of the answer (a sentinel) speaks
+# first, and an alert it raises is decided first.
 _paused_rounds: dict[str, dict] = {}
 _paused_rounds_lock = threading.Lock()
 
@@ -858,8 +866,31 @@ def _agent_name(key: str | None) -> str:
     return AGENTS.get(key or "", {}).get("name", key or "the specialist")
 
 
+# A bare yes to "would you like to make any changes?" -- what to change is
+# still to come. Anywhere else at a pause, "yes" is approval.
+_WANTS_CHANGES_RE = re.compile(
+    r"(yes|yeah|yep|yup|sure|definitely|absolutely|i do|i would|a few|some)"
+    r"( (please|i do|i would|we do|we would|definitely|a few|some))*"
+    r"( ?(i'?d|i would|we'?d|we would) like( to)?( make)?( a few| some| a)?( changes?)?)?|"
+    r"(i'?d|i would|i want|we'?d|we would|we want)( like)?( to)? (make )?(a few |some |a )?changes?",
+    re.IGNORECASE,
+)
+_WHAT_TO_CHANGE_TEXT = "What would you like to change?"
+
+
+def _wants_changes(text: str) -> bool:
+    clean = " ".join(re.sub(r"[,.;:!?]+", " ", (text or "").replace("’", "'")).split())
+    return bool(_WANTS_CHANGES_RE.fullmatch(clean))
+
+
 def _pause_prompt_text(answered_key: str, next_key: str | None) -> str:
-    """Kept in sync by hand with cafeteria-ops.html's FEEDBACK_PAUSE_RE."""
+    """Kept in sync by hand with cafeteria-ops.html's FEEDBACK_PAUSE_RE and
+    MENU_QUESTION_RE."""
+    if answered_key == "menu_designer":
+        ask = "Would you like to make any changes to this menu? Tell me what to change, or say "
+        if next_key:
+            return f"{ask}\"continue\" to go on to the {_agent_name(next_key)}, or \"stop\" to end this round."
+        return f"{ask}\"continue\" to finish this round."
     ask = f"Any feedback on the {_agent_name(answered_key)}'s answer? I'll ask them to revise it."
     if next_key:
         return (f"{ask} If not, the {_agent_name(next_key)} goes next in a few seconds -- "
@@ -979,21 +1010,41 @@ def _handoff_event(agent_key: str, text: str, max_words: int, conversant_records
 
 
 def _pause_events(speaker_uri: str, answer_text: str, conversant_records: list[dict],
-                  conv_id: str, state: dict) -> list:
+                  conv_id: str, state: dict, floor_requests: list[str] = ()) -> list:
     """Close the speaker's turn and every other stale grant, then ask the
-    user for feedback on the answer just given."""
+    user for feedback on the answer just given -- after the agents in
+    floor_requests, who asked for the floor because of it, have been dealt
+    with (see _release_held_prompt)."""
     speaker_key = _agent_key_for_speaker_uri(speaker_uri, conversant_records)
     state["last_key"] = speaker_key
     state["last_answer"] = answer_text or ""
     state["current"] = None
     state["awaiting_user"] = True
+    state["held_for"] = {_normalize_id(u) for u in floor_requests if u}
     _set_paused_round(conv_id, state)
     next_key = state["remaining"][0] if state["remaining"] else None
     logger.info("Round-robin: pausing for feedback on %s (next: %s)", speaker_key, next_key)
     revoke_event = RevokeFloorEvent(to=To(speakerUri=speaker_uri))
     others = [e for e in _revoke_other_granted_specialists("", conversant_records)
               if _normalize_id(e.to.speakerUri) != _normalize_id(speaker_uri)]
+    if state["held_for"]:
+        logger.info("Holding the question until %s had the floor", sorted(state["held_for"]))
+        return [revoke_event, *others]
     return [revoke_event, *others, build_convener_text_event(_pause_prompt_text(speaker_key, next_key))]
+
+
+def _release_held_prompt(conv_id: str, target: To) -> list:
+    """An agent the pause's question was held for has spoken or been turned
+    down: ask the question once nobody else is waiting. Not while an alert is
+    open -- deciding on it leads back to the question."""
+    state = _get_paused_round(conv_id)
+    if not state or not state.get("held_for") or not state.get("awaiting_user"):
+        return []
+    state["held_for"] = state["held_for"] - _target_ids(target)
+    if state["held_for"] or _pending_alerts(conv_id) is not None:
+        return []
+    next_key = state["remaining"][0] if state["remaining"] else None
+    return [build_convener_text_event(_pause_prompt_text(state.get("last_key"), next_key))]
 
 
 def _give_turn(agent_key: str, text: str, conversant_records: list[dict], conv_id: str, state: dict) -> list:
@@ -1025,6 +1076,9 @@ def _decide_for_user_reply_to_pause(text: str, routing_mode: str, conversant_rec
     state["remaining"] = [k for k in state["remaining"] if k in invited]
 
     last_key = state.get("last_key")
+    if last_key == "menu_designer" and last_key in invited and _wants_changes(text):
+        _set_paused_round(conv_id, state)  # still waiting: for the changes themselves
+        return [build_convener_text_event(_WHAT_TO_CHANGE_TEXT)]
     kind = _quick_pause_reply(text) or _classify_reply_at_pause(text, state["question"], last_key)
 
     if kind == "stop" or (kind == "continue" and not state["remaining"]):
@@ -1053,7 +1107,7 @@ def _decide_for_user_reply_to_pause(text: str, routing_mode: str, conversant_rec
 
 
 def _decide_for_resumed_round_reply(speaker_uri: str, answer_text: str, conversant_records: list[dict],
-                                    conv_id: str, state: dict) -> list:
+                                    conv_id: str, state: dict, floor_requests: list[str] = ()) -> list:
     """A specialist replied in a round that has already paused once. The
     floor manager's own round bookkeeping restarted when the user answered
     the pause, so the convener's saved round decides what comes next: a
@@ -1067,17 +1121,19 @@ def _decide_for_resumed_round_reply(speaker_uri: str, answer_text: str, conversa
         # round as it is.
         return [revoke_event]
     state["remaining"] = [k for k in state["remaining"] if k != speaker_key]
-    return _pause_events(speaker_uri, answer_text, conversant_records, conv_id, state)
+    return _pause_events(speaker_uri, answer_text, conversant_records, conv_id, state, floor_requests)
 
 
 def _decide_for_specialist_reply(speaker_uri: str, routing_mode: str, question_text: str, max_words: int,
                                   round_turn_order: list[str], conversant_records: list[dict],
-                                  conv_id: str = "", answer_text: str = "") -> list:
+                                  conv_id: str = "", answer_text: str = "",
+                                  floor_requests: list[str] = ()) -> list:
     revoke_event = RevokeFloorEvent(to=To(speakerUri=speaker_uri))
 
     paused = _get_paused_round(conv_id) if routing_mode == "round_robin" else None
     if paused is not None:
-        return _decide_for_resumed_round_reply(speaker_uri, answer_text, conversant_records, conv_id, paused)
+        return _decide_for_resumed_round_reply(speaker_uri, answer_text, conversant_records, conv_id, paused,
+                                               floor_requests)
 
     if routing_mode != "round_robin" or not question_text:
         # Full-sweep: each agent was already granted+asked up front (see
@@ -1137,7 +1193,7 @@ def _decide_for_specialist_reply(speaker_uri: str, routing_mode: str, question_t
     # since the user's reply restarts the floor manager's own round
     # bookkeeping.
     state = {"question": question_text, "max_words": max_words, "remaining": remaining, "feedback": []}
-    return _pause_events(speaker_uri, answer_text, conversant_records, conv_id, state)
+    return _pause_events(speaker_uri, answer_text, conversant_records, conv_id, state, floor_requests)
 
 
 def _is_guest_record(record: dict) -> bool:
@@ -1239,7 +1295,8 @@ def _decide_floor_request(event, conversant_records: list[dict], conv_id: str = 
         _note_issue_grant(conv_id, target)
         return [GrantFloorEvent(to=target, reason=reason)]
     logger.info("Declining floor request from %s (reason: %r)", requester, reason)
-    return [RevokeFloorEvent(to=target, reason=f"declined: {reason or 'no reason given'}")]
+    return [RevokeFloorEvent(to=target, reason=f"declined: {reason or 'no reason given'}"),
+            *_release_held_prompt(conv_id, target)]
 
 
 # --- Sentinel alerts: the user decides --------------------------------------
@@ -1776,12 +1833,13 @@ def _decide_delegated_utterance(event, conversation) -> list:
         # and its turn is over, so close its floor. An issue it was granted
         # the floor for goes to the user to decide on.
         logger.info("Utterance from guest agent %s; revoking its floor", speaker_uri)
-        revoke = RevokeFloorEvent(to=_to_for_conversant(speaker_uri, conversant_records))
+        speaker = _to_for_conversant(speaker_uri, conversant_records)
+        events = [RevokeFloorEvent(to=speaker)]
         alert_text = _dialog_text(dialog)
         if alert_text and _take_issue_grant(conv_id, speaker_uri, conversant_records):
-            return [revoke, *_sentinel_alert_events(alert_text, round_question, round_max_words,
-                                                    conversant_records, conv_id)]
-        return [revoke]
+            events += _sentinel_alert_events(alert_text, round_question, round_max_words,
+                                             conversant_records, conv_id)
+        return [*events, *_release_held_prompt(conv_id, speaker)]
 
     if not round_question:
         return []
@@ -1794,6 +1852,7 @@ def _decide_delegated_utterance(event, conversation) -> list:
         return _decide_for_specialist_reply(
             speaker_uri, round_routing_mode, round_question, round_max_words, round_turn_order, conversant_records,
             conv_id=conv_id, answer_text=_dialog_text(dialog),
+            floor_requests=list(_param("pendingFloorRequests", []) or []),
         )
     private_key = _private_specialist_key(event, conversant_records)
     if private_key:

@@ -763,8 +763,8 @@ def _decide_for_human_utterance(text: str, routing_mode: str, max_words: int, co
 # requests must be dealt with before the pause's question is asked},
 # "updated": time}
 #
-# The Menu Designer's answer gets a direct question instead ("Would you like
-# to make any changes to this menu?"), which the page never answers by
+# The Menu Designer's answer gets a direct question instead ("Do you want to
+# change anything?"), which the page never answers by
 # itself: everything after it builds on the menu. The question comes last --
 # an agent that asked for the floor because of the answer (a sentinel) speaks
 # first, and an alert it raises is decided first.
@@ -866,7 +866,7 @@ def _agent_name(key: str | None) -> str:
     return AGENTS.get(key or "", {}).get("name", key or "the specialist")
 
 
-# A bare yes to "would you like to make any changes?" -- what to change is
+# A bare yes to "do you want to change anything?" -- what to change is
 # still to come. Anywhere else at a pause, "yes" is approval.
 _WANTS_CHANGES_RE = re.compile(
     r"(yes|yeah|yep|yup|sure|definitely|absolutely|i do|i would|a few|some)"
@@ -875,7 +875,7 @@ _WANTS_CHANGES_RE = re.compile(
     r"(i'?d|i would|i want|we'?d|we would|we want)( like)?( to)? (make )?(a few |some |a )?changes?",
     re.IGNORECASE,
 )
-_WHAT_TO_CHANGE_TEXT = "What would you like to change?"
+_WHAT_TO_CHANGE_TEXT = "OK. Tell me what to change."
 
 
 def _wants_changes(text: str) -> bool:
@@ -887,7 +887,7 @@ def _pause_prompt_text(answered_key: str, next_key: str | None) -> str:
     """Kept in sync by hand with cafeteria-ops.html's FEEDBACK_PAUSE_RE and
     MENU_QUESTION_RE."""
     if answered_key == "menu_designer":
-        ask = "Would you like to make any changes to this menu? Tell me what to change, or say "
+        ask = "Do you want to change anything? Tell me what to change, or say "
         if next_key:
             return f"{ask}\"continue\" to go on to the {_agent_name(next_key)}, or \"stop\" to end this round."
         return f"{ask}\"continue\" to finish this round."

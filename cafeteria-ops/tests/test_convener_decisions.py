@@ -924,7 +924,7 @@ class SentinelAlertDecisionTests(unittest.TestCase):
         events = self._user("override the recall alert")
         texts = [convener_text(e) for e in events]
         self.assertEqual(texts[0], "OK, overriding the food recall alert -- the menu stays as it is.")
-        self.assertIn("Would you like to make any changes to this menu?", texts[1])
+        self.assertIn("Do you want to change anything?", texts[1])
 
     def test_one_answer_for_all_still_decides_every_alert(self):
         self._two_alerts()
@@ -1007,7 +1007,7 @@ class SentinelAlertDecisionTests(unittest.TestCase):
         md = convener._lookup_target_for_agent("menu_designer", convener._conversant_records(self._conversation()))
         events = convener._decide_delegated_utterance(
             self._event(md.speakerUri, "Day 2: Lemon herb pasta", "yes"), self._conversation())
-        self.assertIn("Would you like to make any changes to this menu?", convener_text(events[-1]))
+        self.assertIn("Do you want to change anything?", convener_text(events[-1]))
         self.assertEqual(convener._last_menu("c1"), "Day 2: Lemon herb pasta")
 
     def test_send_outside_round_robin_grants_the_menu_designer(self):
@@ -1045,7 +1045,7 @@ class SentinelAlertDecisionTests(unittest.TestCase):
     def _texts(events):
         return [convener_text(e) for e in events if isinstance(e, convener.UtteranceEvent)]
 
-    MENU_QUESTION = ("Would you like to make any changes to this menu? Tell me what to change, or say \"continue\" "
+    MENU_QUESTION = ("Do you want to change anything? Tell me what to change, or say \"continue\" "
                      "to go on to the Recipe & Portion Specialist, or \"stop\" to end this round.")
 
     def test_the_menu_question_is_asked_when_no_sentinel_wants_to_speak(self):
@@ -1077,7 +1077,7 @@ class SentinelAlertDecisionTests(unittest.TestCase):
         self._pause_on_menu()
         for text in ("yes", "Yes, please!", "I'd like to make some changes"):
             events = self._user(text)
-            self.assertEqual(self._texts(events), ["What would you like to change?"], text)
+            self.assertEqual(self._texts(events), ["OK. Tell me what to change."], text)
             self.assertEqual(len(events), 1)  # nobody gets the floor yet
         with patch.object(convener, "_classify_reply_at_pause", return_value="feedback"):
             events = self._user("make Day 2 dairy-free")
@@ -1101,7 +1101,7 @@ class SentinelAlertDecisionTests(unittest.TestCase):
         events = self._user("Override the alert")
         texts = [convener_text(e) for e in events]
         self.assertEqual(texts[0], "OK, overriding the allergy alert -- the menu stays as it is.")
-        self.assertIn("Would you like to make any changes to this menu?", texts[1])
+        self.assertIn("Do you want to change anything?", texts[1])
         self.assertFalse(any(isinstance(e, convener.GrantFloorEvent) for e in events))
         self.assertTrue(convener._paused_rounds["c1"]["awaiting_user"])
         self.assertIsNone(convener._pending_alerts("c1"))

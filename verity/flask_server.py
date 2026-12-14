@@ -178,7 +178,7 @@ def _handle_manifest_request() -> Response:
         )
 
 
-@app.route('/verity/', methods=['POST'])
+@app.route('/verity/', methods=['POST'], strict_slashes=False)
 def handle_verity_envelope():
     return _handle_openfloor_request()
 

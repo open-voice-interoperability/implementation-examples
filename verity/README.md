@@ -83,11 +83,68 @@ Then restart Verity (on PythonAnywhere, reload the web app).
 
 ### Sending the key
 
-A caller sends its key in an HTTP header:
+A floor (or any other caller) sends its key in an HTTP header of the POST request that carries the envelope:
 
 ```
 Authorization: Bearer <key>
 ```
+
+**The key is not part of the Open Floor message.** Don't put it in the envelope's JSON (`sender`, `events` and so on): the envelope stays exactly as the protocol defines it, and the key travels beside it in the request's headers. This also keeps the key out of conversation logs and out of envelopes that a floor forwards to other agents.
+
+Send the key with every request to Verity, not just the first one. Requests without an utterance don't need it, but sending it anyway does no harm.
+
+Example with `curl`, sending an utterance to Verity on PythonAnywhere (`VERITY_KEY` holds the key):
+
+```bash
+curl -X POST https://secondassistant.pythonanywhere.com/verity/ \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $VERITY_KEY" \
+  -d '{"openFloor": {
+        "schema": {"version": "1.0.0"},
+        "conversation": {"id": "conv-123"},
+        "sender": {"speakerUri": "tag:example.com,2025:my-floor"},
+        "events": [{
+          "eventType": "utterance",
+          "parameters": {"dialogEvent": {
+            "speakerUri": "tag:example.com,2025:user",
+            "features": {"text": {"mimeType": "text/plain",
+                                  "tokens": [{"value": "The Moon orbits the Earth."}]}}}}
+        }]}}'
+```
+
+The same request in Python, with only the standard library:
+
+```python
+import json, os
+from urllib.request import Request, urlopen
+
+envelope = {"openFloor": {
+    "schema": {"version": "1.0.0"},
+    "conversation": {"id": "conv-123"},
+    "sender": {"speakerUri": "tag:example.com,2025:my-floor"},
+    "events": [{
+        "eventType": "utterance",
+        "parameters": {"dialogEvent": {
+            "speakerUri": "tag:example.com,2025:user",
+            "features": {"text": {"mimeType": "text/plain",
+                                  "tokens": [{"value": "The Moon orbits the Earth."}]}}}},
+    }],
+}}
+
+request = Request(
+    "https://secondassistant.pythonanywhere.com/verity/",
+    data=json.dumps(envelope).encode("utf-8"),
+    method="POST",
+    headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + os.environ["VERITY_KEY"],  # the key goes here
+    },
+)
+with urlopen(request) as response:
+    print(json.loads(response.read()))
+```
+
+Keep the key out of source code and out of the repository: read it from an environment variable or a git-ignored file, as above.
 
 A request without a valid key gets `401 Access key required`. The web-floor gateway sends the key for you; see `AGENT_ACCESS_KEYS` in the web-floor README.
 

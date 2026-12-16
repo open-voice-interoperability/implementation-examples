@@ -18,6 +18,7 @@ def review_utterance(user_text: str) -> dict:
         "decision": "unknown",
         "factual_likelihood": 0.5,
         "explanation": "Unable to evaluate this statement.",
+        "error": "internal",
         "suppress": False,
     }
 
@@ -51,6 +52,10 @@ def review_utterance(user_text: str) -> dict:
 
 def _should_suppress_response(response_dict: dict) -> bool:
     if globals.number_conversants <= 1:
+        return False
+
+    # Say so when the statement could not be checked at all.
+    if response_dict.get("error"):
         return False
 
     applicable = str(response_dict.get("applicable", "")).strip().lower()

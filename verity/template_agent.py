@@ -252,6 +252,21 @@ class TemplateAgent(BotAgent):
             sender_name = self._resolve_sender_conversational_name(event, in_envelope)
             request_prefix = "the request was to verify an utterance: "
 
+            if response_dict.get("error"):
+                if self.is_sentinel:
+                    logger.info("[UTTERANCE] Sentinel active and the check failed (%s); no response sent",
+                                response_dict.get("error"))
+                    return
+                if response_dict.get("error") == "llm_unavailable":
+                    error_text = ("I couldn't check that statement right now because I couldn't reach "
+                                  "my language model. Please try again later.")
+                else:
+                    error_text = "I couldn't check that statement right now. Please try again later."
+                if sender_name:
+                    error_text = f"{sender_name}: {error_text}"
+                self._append_utterance(out_envelope, error_text, in_envelope)
+                return
+
             applicable = response_dict.get("applicable")
             self.decision = response_dict.get("decision", "factual")
             if applicable == "no":

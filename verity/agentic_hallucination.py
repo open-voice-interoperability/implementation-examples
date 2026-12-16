@@ -3,6 +3,7 @@ import json
 import ast
 from pathlib import Path
 import logging
+from logging.handlers import RotatingFileHandler
 
 import openai
 from openai import OpenAI
@@ -16,15 +17,20 @@ else:
     os.environ["OPENAI_API_KEY"] = _preexisting_openai_api_key
 
 
-# Configure Logging
+# Configure Logging. The log file rolls over at about 1 MB and keeps two old
+# copies, so it can't fill the disk. It records the length of each utterance,
+# not its text.
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler("pipeline.log"),
+        RotatingFileHandler("pipeline.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8"),
         logging.StreamHandler()
     ]
 )
+
+# Longer utterances are cut to this many characters before they go to the model.
+MAX_UTTERANCE_CHARS = int(os.environ.get("VERITY_MAX_UTTERANCE_CHARS", 2000))
 # Prevent httpx/openai from logging request headers (which include the API key)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("openai").setLevel(logging.WARNING)
@@ -127,33 +133,40 @@ reviewer_agent = LLMIntegrationAgent(
 ###############################################################################
 
 
-def interactive_process(utterance):
-    import json
-    # Fallback response as Python dict string that ast.literal_eval can parse
-    fallback_dict = {
+def _fallback(error: str) -> str:
+    """A reply as a Python dict string that ast.literal_eval can parse. The
+    'error' key tells the agent that the statement was not actually checked."""
+    return str({
         'applicable': 'no',
         'decision': 'unknown',
         'factual_likelihood': 0.5,
-        'explanation': 'Unable to process utterance at this time.'
-    }
-   
+        'explanation': 'Unable to process utterance at this time.',
+        'error': error,
+    })
+
+
+def interactive_process(utterance):
+    utterance = str(utterance or "")
+    if len(utterance) > MAX_UTTERANCE_CHARS:
+        _logger.info("Utterance cut from %d to %d characters", len(utterance), MAX_UTTERANCE_CHARS)
+        utterance = utterance[:MAX_UTTERANCE_CHARS]
+
     try:
         review_response = reviewer_agent.generate_reply(utterance)
         if review_response is None:
-            logging.error(f"Response is None for prompt: {utterance}")
-            return str(fallback_dict)
-        
+            _logger.error("No model reply for an utterance of %d characters", len(utterance))
+            return _fallback('llm_unavailable')
+
         # Verify the response can be parsed
         try:
-            ast.literal_eval(review_response)
-            return review_response
+            if isinstance(ast.literal_eval(review_response), dict):
+                return review_response
         except (ValueError, SyntaxError):
-            logging.error(f"Response not a valid dict: {review_response}")
-            return str(fallback_dict)
-            
+            pass
+        _logger.error("Model reply was not a dict (%d characters)", len(review_response))
+        return _fallback('bad_reply')
+
     except Exception as e:
-        logging.error(f"Error processing prompt: {e}")
-        return str(fallback_dict)
-   
-    return str(fallback_dict)
+        _logger.error("Error processing utterance: %s", type(e).__name__)
+        return _fallback('internal')
 

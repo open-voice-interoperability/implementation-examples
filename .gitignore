@@ -124,3 +124,6 @@ cafeteria-ops/logs/
 
 # Locally saved data snapshots (e.g. the FSIS recall list saved from a browser) -- large and refreshed by hand
 cafeteria-ops/data/
+
+# Verity log files (may contain what people said)
+verity/pipeline.log*

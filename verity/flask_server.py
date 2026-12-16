@@ -5,7 +5,11 @@ Flask HTTP Server for Verity (OpenFloor)
 
 import os
 import sys
+import hmac
+import time
 import logging
+import threading
+from collections import deque
 from flask import Flask, request, Response, jsonify
 from flask_cors import CORS
 
@@ -26,6 +30,150 @@ logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
+
+# Refuse request bodies over this size (Flask answers 413), so one huge
+# utterance can't run up the language model bill.
+app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("VERITY_MAX_REQUEST_BYTES", 64_000))
+
+
+###############################################################################
+# Access keys and rate limits
+#
+# Only requests that would use the language model (envelopes that contain an
+# utterance) need a key and count toward the limits. Manifest requests,
+# invitations, bye and the health check stay open, so other floors can still
+# discover Verity.
+#
+#   VERITY_ACCESS_KEYS=webfloor:<key>,alice:<key>   one name:key pair per user;
+#                                                   empty = no key needed
+#   VERITY_RATE_PER_MINUTE=20    per key (or for everyone, without keys)
+#   VERITY_RATE_PER_DAY=300      per key (or for everyone, without keys)
+#   VERITY_GLOBAL_PER_DAY=1000   all keys together
+#
+# Counts are kept in memory: they reset when the web app reloads, and each
+# worker process keeps its own, so the limits are approximate.
+###############################################################################
+
+def _access_keys() -> dict:
+    """name -> key, from VERITY_ACCESS_KEYS (name:key pairs separated by commas)."""
+    keys = {}
+    for pair in os.environ.get("VERITY_ACCESS_KEYS", "").split(","):
+        name, sep, key = pair.partition(":")
+        if sep and name.strip() and key.strip():
+            keys[name.strip()] = key.strip()
+    return keys
+
+
+def _limit(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+class _RateLimiter:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self._lock:
+            self._recent = {}          # name -> deque of request times in the last minute
+            self._daily = {}           # name -> requests today (UTC)
+            self._global_today = 0
+            self._day = self._utc_day()
+
+    @staticmethod
+    def _utc_day() -> int:
+        return int(time.time() // 86400)
+
+    @staticmethod
+    def _seconds_to_midnight() -> int:
+        return int(86400 - time.time() % 86400) + 1
+
+    def check(self, name: str):
+        """Count one request for `name`. Returns None if allowed, else (message, retry_after_seconds)."""
+        per_minute = _limit("VERITY_RATE_PER_MINUTE", 20)
+        per_day = _limit("VERITY_RATE_PER_DAY", 300)
+        global_per_day = _limit("VERITY_GLOBAL_PER_DAY", 1000)
+        now = time.time()
+        with self._lock:
+            if self._utc_day() != self._day:
+                self._daily, self._global_today, self._day = {}, 0, self._utc_day()
+            recent = self._recent.setdefault(name, deque())
+            while recent and recent[0] <= now - 60:
+                recent.popleft()
+            if self._global_today >= global_per_day:
+                return "Verity has reached its daily limit for everyone", self._seconds_to_midnight()
+            if self._daily.get(name, 0) >= per_day:
+                return "Daily limit reached for this key", self._seconds_to_midnight()
+            if len(recent) >= per_minute:
+                return "Too many requests per minute", int(recent[0] + 60 - now) + 1
+            recent.append(now)
+            self._daily[name] = self._daily.get(name, 0) + 1
+            self._global_today += 1
+            return None
+
+
+rate_limiter = _RateLimiter()
+
+
+def _uses_language_model() -> bool:
+    """True if this request is an envelope that contains an utterance event."""
+    if request.method != "POST" or request.path.rstrip("/") == "/manifest":
+        return False
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return False
+    envelope = payload.get("openFloor", payload)
+    events = envelope.get("events") if isinstance(envelope, dict) else None
+    return isinstance(events, list) and any(
+        isinstance(e, dict) and e.get("eventType") == "utterance" for e in events)
+
+
+def _key_name_for_request():
+    """The name of the key sent with this request, '' if none matches.
+    Returns 'everyone' when no keys are configured."""
+    keys = _access_keys()
+    if not keys:
+        return "everyone"
+    sent = request.headers.get("Authorization", "")
+    sent = sent[7:].strip() if sent.lower().startswith("bearer ") else ""
+    found = ""
+    for name, key in keys.items():   # compare with every key, so timing reveals nothing
+        if hmac.compare_digest(sent.encode(), key.encode()):
+            found = name
+    return found
+
+
+def _json_error(message: str, status: int, headers: dict = None) -> Response:
+    response = jsonify({"error": message})
+    response.status_code = status
+    for header, value in (headers or {}).items():
+        response.headers[header] = value
+    return response
+
+
+@app.before_request
+def check_access_and_limits():
+    if request.method == "OPTIONS" or not _uses_language_model():
+        return None
+    name = _key_name_for_request()
+    if not name:
+        logger.warning("Refused a request without a valid access key")
+        return _json_error("Access key required", 401, {"WWW-Authenticate": "Bearer"})
+    refused = rate_limiter.check(name)
+    if refused:
+        message, retry_after = refused
+        logger.warning("Rate limit for %s: %s", name, message)
+        return _json_error(message, 429, {"Retry-After": str(retry_after)})
+    logger.info("Utterance request from %s", name)
+    return None
+
+
+@app.errorhandler(413)
+def too_large(e):
+    return _json_error("Request too large", 413)
 
 
 def _runtime_base_url() -> str:
@@ -97,19 +245,11 @@ def _handle_openfloor_request() -> Response:
 
         except ValueError as e:
             logger.error("Invalid envelope format: %s", e)
-            return Response(
-                f'{{"error": "Invalid envelope format: {str(e)}"}}',
-                status=400,
-                mimetype='application/json'
-            )
+            return _json_error("Invalid envelope format", 400)
 
     except Exception as e:
         logger.exception("Error processing envelope: %s", e)
-        return Response(
-            f'{{"error": "Internal server error", "detail": "{str(e)}"}}',
-            status=500,
-            mimetype='application/json'
-        )
+        return _json_error("Internal server error", 500)
 
 
 def _manifest_dict() -> dict:
@@ -159,23 +299,16 @@ def _handle_manifest_request() -> Response:
 
         logger.info("Returning manifest response for conversation %s", conv_id)
 
+
         return Response(response_json, status=200, mimetype='application/json')
 
     except ValueError as e:
         logger.error("Invalid manifest request format: %s", e)
-        return Response(
-            f'{{"error": "Invalid manifest request format: {str(e)}"}}',
-            status=400,
-            mimetype='application/json'
-        )
+        return _json_error("Invalid manifest request format", 400)
 
     except Exception as e:
         logger.exception("Error handling manifest request: %s", e)
-        return Response(
-            f'{{"error": "Internal server error", "detail": "{str(e)}"}}',
-            status=500,
-            mimetype='application/json'
-        )
+        return _json_error("Internal server error", 500)
 
 
 @app.route('/verity/', methods=['POST'], strict_slashes=False)

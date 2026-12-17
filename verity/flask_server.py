@@ -122,7 +122,7 @@ def _uses_language_model() -> bool:
     """True if this request is an envelope that contains an utterance event."""
     if request.method != "POST" or request.path.rstrip("/") == "/manifest":
         return False
-    payload = request.get_json(silent=True)
+    payload = request.get_json(silent=True, force=True)   # whatever the Content-Type says
     if not isinstance(payload, dict):
         return False
     envelope = payload.get("openFloor", payload)

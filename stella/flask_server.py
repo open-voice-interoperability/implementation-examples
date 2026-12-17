@@ -18,6 +18,7 @@ else:
 
 from template_agent import TemplateAgent, load_manifest_from_config
 import envelope_handler
+import access_control
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,6 +27,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
+# Access keys (STELLA_ACCESS_KEYS), rate limits and a request size limit.
+access_control.install(app)
 
 
 def _runtime_base_url() -> str:
@@ -66,12 +69,12 @@ def handle_envelope():
     try:
         json_payload = request.get_data(as_text=True)
         if not json_payload:
-            return Response('{"error": "Empty request body"}', status=400, mimetype="application/json")
+            return access_control.json_error("Empty request body", 400)
 
         request_base_url = request.host_url.rstrip("/")
         _apply_runtime_identity(request_base_url)
 
-        logger.info("Received envelope: %s...", json_payload[:100])
+        logger.info("Received envelope (%d characters)", len(json_payload))
 
         in_envelope = envelope_handler.parse_incoming_envelope(json_payload)
         conv_id = envelope_handler.extract_conversation_id(in_envelope)
@@ -87,18 +90,10 @@ def handle_envelope():
 
     except ValueError as exc:
         logger.error("Invalid envelope format: %s", exc)
-        return Response(
-            f'{{"error": "Invalid envelope format: {str(exc)}"}}',
-            status=400,
-            mimetype="application/json",
-        )
+        return access_control.json_error("Invalid envelope format", 400)
     except Exception as exc:
         logger.exception("Error processing envelope: %s", exc)
-        return Response(
-            f'{{"error": "Internal server error", "detail": "{str(exc)}"}}',
-            status=500,
-            mimetype="application/json",
-        )
+        return access_control.json_error("Internal server error", 500)
 
 
 @app.route("/health", methods=["GET"])

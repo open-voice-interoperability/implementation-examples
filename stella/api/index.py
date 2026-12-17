@@ -20,8 +20,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 # before utterance_handler is imported, since it reads this at import time.
 os.environ["LLM_PROVIDER"] = "openai"
 
+import access_control
+
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
+# Access keys (STELLA_ACCESS_KEYS), rate limits and a request size limit.
+access_control.install(app)
 
 manifest = None
 agent = None
@@ -59,7 +63,7 @@ def handle_request():
 
     current_agent, init_error = _get_agent()
     if init_error:
-        return Response(f"Agent startup error: {init_error}", status=500)
+        return access_control.json_error("Agent startup failed", 500)
     
     # Identify as whatever host this request reached (production alias or a
     # preview URL), matching flask_server.py's _apply_runtime_identity, so
@@ -79,7 +83,8 @@ def handle_request():
     try:
         in_envelope = envelope_handler.parse_incoming_envelope(payload_text)
     except Exception as e:
-        return Response(f"Invalid OpenFloor payload: {e}", status=400)
+        print(f"ERROR server.py: Invalid OpenFloor payload: {e.__class__.__name__}: {e}", flush=True)
+        return access_control.json_error("Invalid OpenFloor payload", 400)
 
     # Process and serialize response
     try:
@@ -89,7 +94,7 @@ def handle_request():
         error_text = f"{exc.__class__.__name__}: {exc}"
         print(f"ERROR server.py: Envelope processing failed: {error_text}", flush=True)
         print(traceback.format_exc(), flush=True)
-        return Response(f"Envelope processing error: {error_text}", status=500)
+        return access_control.json_error("Envelope processing error", 500)
 
     return Response(payload_str, mimetype="application/json")
 
@@ -98,7 +103,7 @@ def handle_request():
 def health():
     current_agent, init_error = _get_agent()
     if init_error:
-        return jsonify({"status": "unhealthy", "error": init_error}), 500
+        return jsonify({"status": "unhealthy", "error": "Agent startup failed"}), 500
 
     return jsonify({
         "status": "healthy",

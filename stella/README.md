@@ -417,6 +417,45 @@ stella/
     └── index.py            # Serverless function
 ```
 
+## 🔑 Access Keys and Rate Limits
+
+Answering a question uses a language model, which costs money. To control who can do that, Stella can require an access key. It works the same way as Verity's; see the Verity README for more detail and examples in `curl` and Python.
+
+**What needs a key:** only envelopes that contain an `utterance` event. `getManifests`, `invite`, `bye` and `GET /health` stay open, so floors can still find and invite Stella.
+
+**Turning keys on:** set `STELLA_ACCESS_KEYS` to one `name:key` pair for each program that calls Stella, separated by commas:
+
+```
+STELLA_ACCESS_KEYS=webfloor:<key1>,alice:<key2>
+```
+
+- The name is only a label; it appears in the log, the key never does.
+- To make a key: `python -c "import secrets; print(secrets.token_urlsafe(32))"`
+- When `STELLA_ACCESS_KEYS` is not set, Stella needs no key, but the rate limits still apply.
+- Locally, put the setting in `.env`, which git ignores. On Vercel, add it under Settings → Environment Variables and redeploy.
+
+**Before turning keys on, make sure every program that calls Stella sends its key.** Otherwise they get `401 Access key required` for every utterance.
+
+**Sending the key:** in an HTTP header of the POST request, not in the envelope:
+
+```
+Authorization: Bearer <key>
+```
+
+The web-floor gateway does this for you: add `https://openvoice-stella.vercel.app/=<key>` to its `AGENT_ACCESS_KEYS`.
+
+**Rate limits** (each key has its own; without keys they apply to all callers together):
+
+| Setting | Default | Limit |
+|---|---|---|
+| `STELLA_RATE_PER_MINUTE` | 20 | utterances per minute, per key |
+| `STELLA_RATE_PER_DAY` | 300 | utterances per day, per key |
+| `STELLA_GLOBAL_PER_DAY` | 1000 | utterances per day, all keys together |
+
+A request over a limit gets `429` with a `Retry-After` header. Requests larger than 64 KB get `413` (`STELLA_MAX_REQUEST_BYTES`). The counts are kept in memory, so they start over when the server restarts, and on Vercel each running instance keeps its own: treat the limits as approximate.
+
+**Finding problems:** the log shows `Refused a request without a valid access key`, `Rate limit for <name>: <reason>`, and `Utterance request from <name>` for each accepted utterance.
+
 ## 🔧 Configuration
 
 ### assistant_config.json
